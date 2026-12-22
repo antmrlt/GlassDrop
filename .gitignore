@@ -1,0 +1,15 @@
+# Windows (Rust)
+windows/target/
+
+# Android
+android/.gradle/
+android/.kotlin/
+android/build/
+android/app/build/
+android/local.properties
+android/.idea/
+*.iml
+
+# Divers
+.DS_Store
+Thumbs.db

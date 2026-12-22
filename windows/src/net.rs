@@ -1,0 +1,219 @@
+//! Réseau local : découverte UDP et fonctions client HTTP (demande, envoi, récupération).
+
+use crate::proto::{Device, Identity, Reply, Request, KIND_PC};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpStream, UdpSocket};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+pub const DISCOVERY_PORT: u16 = 53318;
+pub type Devices = Arc<Mutex<HashMap<String, Device>>>;
+
+/// Répond aux diffusions des autres appareils GlassDrop.
+pub fn spawn_responder(ident: Arc<Identity>) {
+    std::thread::spawn(move || {
+        let Ok(sock) = UdpSocket::bind(("0.0.0.0", DISCOVERY_PORT)) else { return };
+        let mut buf = [0u8; 512];
+        loop {
+            if let Ok((n, from)) = sock.recv_from(&mut buf) {
+                if &buf[..n] == b"GLASSDROP_DISCOVER" {
+                    let msg = format!("GLASSDROP_HERE|{}|{}|{}|{}", ident.name.replace('|', " "), crate::proto::PORT, ident.id, KIND_PC);
+                    let _ = sock.send_to(msg.as_bytes(), from);
+                }
+            }
+        }
+    });
+}
+
+/// Diffuse régulièrement pour trouver les appareils du même réseau.
+pub fn spawn_discovery(ident: Arc<Identity>, devices: Devices) {
+    std::thread::spawn(move || loop {
+        if let Ok(found) = discover_once(Duration::from_millis(1200)) {
+            let mut map = devices.lock().unwrap();
+            for d in found {
+                if d.id == ident.id {
+                    continue;
+                }
+                let e = map.entry(d.id.clone()).or_insert(d.clone());
+                e.lan = d.lan;
+                e.name = d.name.clone();
+                e.kind = d.kind;
+                e.seen = Instant::now();
+            }
+        }
+        std::thread::sleep(Duration::from_secs(3));
+    });
+}
+
+pub fn discover_once(wait: Duration) -> std::io::Result<Vec<Device>> {
+    let sock = UdpSocket::bind("0.0.0.0:0")?;
+    sock.set_broadcast(true)?;
+    sock.set_read_timeout(Some(Duration::from_millis(250)))?;
+    let _ = sock.send_to(b"GLASSDROP_DISCOVER", ("255.255.255.255", DISCOVERY_PORT));
+    let start = Instant::now();
+    let mut out = Vec::new();
+    let mut buf = [0u8; 512];
+    while start.elapsed() < wait {
+        if let Ok((n, from)) = sock.recv_from(&mut buf) {
+            let msg = String::from_utf8_lossy(&buf[..n]).to_string();
+            let p: Vec<&str> = msg.trim().split('|').collect();
+            if p.len() >= 3 && p[0] == "GLASSDROP_HERE" {
+                if let Ok(port) = p[2].parse::<u16>() {
+                    let id = p.get(3).map(|s| s.to_string()).unwrap_or_else(|| format!("lan-{}", from.ip()));
+                    let kind = p.get(4).and_then(|k| k.parse().ok()).unwrap_or(2);
+                    out.push(Device {
+                        id,
+                        name: p[1].to_string(),
+                        kind,
+                        ble: None,
+                        ble_random: false,
+                        lan: Some(SocketAddr::new(from.ip(), port)),
+                        rssi: 0,
+                        seen: Instant::now(),
+                    });
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub fn percent_encode(s: &str) -> String {
+    let mut o = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => o.push(b as char),
+            _ => o.push_str(&format!("%{b:02X}")),
+        }
+    }
+    o
+}
+
+pub fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(if b[i] == b'+' { b' ' } else { b[i] });
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+fn read_status_and_headers(stream: &TcpStream) -> Result<(u16, HashMap<String, String>, BufReader<TcpStream>), String> {
+    let mut r = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
+    let mut line = String::new();
+    r.read_line(&mut line).map_err(|_| "pas de réponse".to_string())?;
+    let code = line.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+    let mut headers = HashMap::new();
+    loop {
+        let mut h = String::new();
+        if r.read_line(&mut h).map_err(|e| e.to_string())? == 0 || h.trim().is_empty() {
+            break;
+        }
+        if let Some((k, v)) = h.split_once(':') {
+            headers.insert(k.trim().to_lowercase(), v.trim().to_string());
+        }
+    }
+    Ok((code, headers, r))
+}
+
+/// Demande sur le réseau local (POST /ask) : bloque jusqu'à la décision.
+pub fn ask(addr: SocketAddr, req: &Request) -> Result<Reply, String> {
+    let body = serde_json::to_vec(req).map_err(|e| e.to_string())?;
+    let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(3)).map_err(|_| "appareil injoignable".to_string())?;
+    s.set_read_timeout(Some(Duration::from_secs(75))).ok();
+    let head = format!("POST /ask HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+    s.write_all(head.as_bytes()).map_err(|e| e.to_string())?;
+    s.write_all(&body).map_err(|e| e.to_string())?;
+    let (code, h, mut r) = read_status_and_headers(&s)?;
+    if code != 200 {
+        return Err(format!("demande refusée ({code})"));
+    }
+    let len: usize = h.get("content-length").and_then(|l| l.parse().ok()).unwrap_or(0);
+    let mut buf = vec![0u8; len];
+    r.read_exact(&mut buf).map_err(|e| e.to_string())?;
+    serde_json::from_slice(&buf).map_err(|e| e.to_string())
+}
+
+/// Envoie un fichier (POST /upload) ; `progress(envoyés, total)`.
+pub fn push(addr: SocketAddr, token: &str, path: &Path, mut progress: impl FnMut(u64, u64)) -> Result<(), String> {
+    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "fichier".into());
+    let mut file = std::fs::File::open(path).map_err(|e| format!("lecture impossible : {e}"))?;
+    let size = file.metadata().map_err(|e| e.to_string())?.len();
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(4)).map_err(|_| "appareil injoignable".to_string())?;
+    stream.set_write_timeout(Some(Duration::from_secs(20))).ok();
+    stream.set_read_timeout(Some(Duration::from_secs(30))).ok();
+    let host = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "PC".into());
+    let head = format!(
+        "POST /upload HTTP/1.1\r\nHost: {addr}\r\nX-Token: {token}\r\nX-Filename: {}\r\nX-Sender: {}\r\nContent-Type: application/octet-stream\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n",
+        percent_encode(&name),
+        percent_encode(&host)
+    );
+    stream.write_all(head.as_bytes()).map_err(|e| e.to_string())?;
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut sent = 0u64;
+    progress(0, size);
+    loop {
+        let n = file.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        stream.write_all(&buf[..n]).map_err(|_| "connexion coupée pendant l'envoi".to_string())?;
+        sent += n as u64;
+        progress(sent, size);
+    }
+    stream.flush().ok();
+    let (code, _, _) = read_status_and_headers(&stream)?;
+    match code {
+        200 => Ok(()),
+        507 => Err("stockage de l'appareil plein".into()),
+        403 => Err("transfert non autorisé".into()),
+        c => Err(format!("refusé par l'appareil ({c})")),
+    }
+}
+
+/// Récupère le fichier n° `i` (GET /pull) dans `dir` ; renvoie le chemin écrit.
+pub fn pull(addr: SocketAddr, token: &str, i: usize, dir: &Path, mut progress: impl FnMut(&str, u64, u64)) -> Result<PathBuf, String> {
+    let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(4)).map_err(|_| "appareil injoignable".to_string())?;
+    s.set_read_timeout(Some(Duration::from_secs(30))).ok();
+    let head = format!("GET /pull?token={token}&i={i} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    s.write_all(head.as_bytes()).map_err(|e| e.to_string())?;
+    let (code, h, mut r) = read_status_and_headers(&s)?;
+    if code != 200 {
+        return Err(format!("fichier indisponible ({code})"));
+    }
+    let size: u64 = h.get("content-length").and_then(|l| l.parse().ok()).unwrap_or(0);
+    let name = crate::proto::safe_name(&percent_decode(h.get("x-filename").map(|s| s.as_str()).unwrap_or("fichier")));
+    let path = crate::proto::unique_path(dir, &name);
+    let tmp = path.with_extension("glassdrop-partiel");
+    let mut out = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut got = 0u64;
+    progress(&name, 0, size);
+    while got < size {
+        let n = r.read(&mut buf[..(size - got).min(256 * 1024) as usize]).map_err(|_| "connexion coupée".to_string())?;
+        if n == 0 {
+            break;
+        }
+        out.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+        got += n as u64;
+        progress(&name, got, size);
+    }
+    drop(out);
+    if got != size {
+        let _ = std::fs::remove_file(&tmp);
+        return Err("transfert interrompu".into());
+    }
+    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
+    Ok(path)
+}
