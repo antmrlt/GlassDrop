@@ -12,12 +12,20 @@ import android.net.wifi.WifiManager
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.launch
 
 /** Service au premier plan : garde le serveur actif même écran éteint. */
 class ReceiverService : Service() {
     private var started = false
     private var multicast: WifiManager.MulticastLock? = null
     private val main = Handler(Looper.getMainLooper())
+    private var scope: CoroutineScope? = null
+    private var overlay: Overlay? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -41,10 +49,18 @@ class ReceiverService : Service() {
         }
         Hub.island.value = Island.Ready
         Engine.start(applicationContext)
+
+        // Popup par-dessus les autres apps pour les réceptions.
+        val o = Overlay(applicationContext).also { overlay = it }
+        scope = CoroutineScope(SupervisorJob() + Dispatchers.Main).apply {
+            launch { combine(Hub.island, Hub.foreground) { i, f -> i to f }.collect { (i, f) -> o.update(i, f) } }
+        }
         return START_STICKY
     }
 
     override fun onDestroy() {
+        scope?.cancel()
+        overlay?.update(Island.Stopped, true)
         Engine.stop()
         multicast?.release()
         started = false

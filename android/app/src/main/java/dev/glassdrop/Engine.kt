@@ -64,6 +64,23 @@ object Engine {
         restartBle()
     }
 
+    /**
+     * Debug uniquement : fait apparaître des appareils pour les captures et les
+     * tests sur émulateur (le PC hôte est joignable en 10.0.2.2).
+     */
+    fun demo(pcId: String?) {
+        if (!debuggable) return
+        Thread {
+            repeat(60) {
+                seen(Device(pcId ?: "cc070bd8", "PC-Bureau", KIND_PC, lan = "10.0.2.2:$PORT", rssi = -40))
+                seen(Device("a1b2c3d4", "Pixel de Léa", KIND_PHONE, bleAddress = "AA:BB:CC:DD:EE:01", rssi = -55))
+                seen(Device("b2c3d4e5", "Galaxy S24", KIND_PHONE, bleAddress = "AA:BB:CC:DD:EE:02", rssi = -68))
+                seen(Device("c3d4e5f6", "PC du salon", KIND_PC, bleAddress = "AA:BB:CC:DD:EE:03", rssi = -80))
+                Thread.sleep(3000)
+            }
+        }.start()
+    }
+
     fun restartBle() {
         ble?.stop()
         val b = Ble(ctx) { handleRequest(it, viaLan = false) }
@@ -109,11 +126,13 @@ object Engine {
 
     private fun human(n: Long): String = android.text.format.Formatter.formatShortFileSize(ctx, n)
 
-    private fun done(ok: Boolean, name: String, msg: String) {
-        set(Island.Done(name, ok, msg))
+    private fun done(ok: Boolean, name: String, msg: String, incoming: Boolean = false, uri: Uri? = null) {
+        val d = Island.Done(name, ok, msg, incoming, uri)
+        set(d)
         Thread {
-            Thread.sleep(2600)
-            if (Hub.island.value is Island.Done) set(Island.Ready)
+            Thread.sleep(if (incoming && ok) 5000 else 2600)
+            if (Hub.island.value === d) set(Island.Ready)
+            if (!incoming) Hub.sendTarget.compareAndSet(Hub.sendTarget.value, null)
         }.start()
     }
 
@@ -143,7 +162,8 @@ object Engine {
         val q = SynchronousQueue<Boolean>()
         decision = q
         set(Island.Asking(req.name, req.kind == "phone", summary))
-        Notifier.ask(ctx, req.name, summary)
+        // Notification seulement si ni l'écran principal ni la popup ne sont visibles.
+        if (!Hub.foreground.value && !android.provider.Settings.canDrawOverlays(ctx)) Notifier.ask(ctx, req.name, summary)
         val ok = q.poll(60, TimeUnit.SECONDS) ?: false
         decision = null
         Notifier.clearAsk(ctx)
@@ -195,6 +215,7 @@ object Engine {
                 val j = Wifi.join(ctx, host).also { joined = it }
                 open = { j.connect(host.port) }
             }
+            var last: Uri? = null
             req.files.forEachIndexed { i, _ ->
                 open().use { s ->
                     s.soTimeout = 30_000
@@ -209,15 +230,15 @@ object Engine {
                     val size = h["content-length"]?.toLongOrNull() ?: throw IllegalStateException("taille manquante")
                     // Jamais plus que ce qui a été accepté.
                     if (size != req.files[i].second) throw IllegalStateException("taille différente de celle annoncée")
-                    save(req.files[i].first, size, input, req.name, i, req.files.size)
+                    last = save(req.files[i].first, size, input, req.name, i, req.files.size).uri
                 }
             }
             val msg = if (req.files.size > 1) "${req.files.size} fichiers reçus de ${req.name}" else "Reçu de ${req.name}"
             incoming.remove(req.token)
-            done(true, req.files.lastOrNull()?.first ?: "", msg)
+            done(true, req.files.lastOrNull()?.first ?: "", msg, incoming = true, uri = last)
         } catch (e: Exception) {
             incoming.remove(req.token)
-            done(false, "", e.message ?: "échec")
+            done(false, "", e.message ?: "échec", incoming = true)
         } finally {
             joined?.close()
         }
@@ -267,9 +288,12 @@ object Engine {
 
     // ------------------------------------------------------------ envoi
 
-    fun describe(uris: List<Uri>): List<Outgoing> = uris.map { u ->
+    /** Nom et taille de chaque fichier ; ceux qu'on ne peut pas lire sont écartés. */
+    fun describe(uris: List<Uri>): List<Outgoing> = uris.mapNotNull { u ->
         var name = u.lastPathSegment ?: "fichier"
         var size = -1L
+        val readable = runCatching { ctx.contentResolver.openAssetFileDescriptor(u, "r")?.use { true } ?: false }.getOrDefault(false)
+        if (!readable) return@mapNotNull null
         runCatching {
             ctx.contentResolver.query(u, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { c ->
                 if (c.moveToFirst()) {
@@ -283,6 +307,8 @@ object Engine {
     }
 
     fun send(target: Device, files: List<Outgoing>) {
+        if (files.isEmpty()) return
+        Hub.sendTarget.value = target.id
         Thread {
             var joined: Joined? = null
             try {
@@ -534,13 +560,13 @@ object Engine {
                 val from = st.from
                 val index = st.count
                 val total = st.files.size
-                try {
+                val saved = try {
                     save(name, len, input, from, index, total)
                 } catch (e: Exception) {
                     val full507 = e.message == "Stockage plein"
                     runCatching { respond(s, if (full507) "507 Insufficient Storage" else "500 Internal Server Error", (e.message ?: "échec").toByteArray()) }
                     incoming.remove(token)
-                    done(false, name, e.message ?: "échec")
+                    done(false, name, e.message ?: "échec", incoming = true)
                     return@use
                 }
                 respond(s, "200 OK", "OK".toByteArray())
@@ -549,7 +575,7 @@ object Engine {
                 if (st.count >= total) {
                     incoming.remove(token)
                     val msg = if (total > 1) "$total fichiers reçus de $from" else "Reçu de $from"
-                    done(true, name, msg)
+                    done(true, name, msg, incoming = true, uri = saved.uri)
                     hotspot?.let { hs -> Thread { Thread.sleep(1500); hs.close(); if (hotspot === hs) hotspot = null }.start() }
                 }
             }

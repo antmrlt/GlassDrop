@@ -19,7 +19,8 @@ sealed interface Island {
     data class Waiting(val to: String) : Island
     data class Receiving(val name: String, val received: Long, val size: Long, val from: String, val index: Int = 0, val total: Int = 1) : Island
     data class Sending(val name: String, val sent: Long, val size: Long, val to: String, val index: Int = 0, val total: Int = 1) : Island
-    data class Done(val name: String, val ok: Boolean, val message: String) : Island
+    /** incoming : fichier reçu (sinon envoi) ; uri : dernier fichier reçu, pour "Ouvrir". */
+    data class Done(val name: String, val ok: Boolean, val message: String, val incoming: Boolean = false, val uri: Uri? = null) : Island
 }
 
 /** État partagé entre le service (réception) et l'écran. */
@@ -28,6 +29,10 @@ object Hub {
     val history = MutableStateFlow<List<ReceivedFile>>(emptyList())
     /** Incrémenté à chaque début de réception : déclenche l'onde à l'écran. */
     val pulse = MutableStateFlow(0)
+    /** Appareil auquel on est en train d'envoyer (pour l'anneau de progression). */
+    val sendTarget = MutableStateFlow<String?>(null)
+    /** L'écran principal est visible : pas besoin de popup par-dessus. */
+    val foreground = MutableStateFlow(false)
 
     fun deviceName(ctx: Context): String =
         Settings.Global.getString(ctx.contentResolver, Settings.Global.DEVICE_NAME)

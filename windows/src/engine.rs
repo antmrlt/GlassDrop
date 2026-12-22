@@ -373,7 +373,8 @@ impl Engine {
         let Ok(l) = TcpListener::bind(("0.0.0.0", PORT)) else { return };
         for s in l.incoming().flatten() {
             // Seuls les pairs du réseau local (ou du réseau temporaire) sont servis.
-            let local = s.peer_addr().map(|a| is_local_peer(&a.ip())).unwrap_or(false);
+            // (La boucle locale n'est acceptée que dans les versions de test.)
+            let local = s.peer_addr().map(|a| is_local_peer(&a.ip()) || (cfg!(debug_assertions) && a.ip().is_loopback())).unwrap_or(false);
             if !local || self.connections.load(Ordering::SeqCst) >= MAX_CONNECTIONS {
                 continue;
             }
