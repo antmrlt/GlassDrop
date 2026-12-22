@@ -19,7 +19,7 @@ pub const CH_INFO: GUID = GUID::from_u128(0x6f1d0004_5a1e_4c1a_9d2b_676c61737364
 const COMPANY: u16 = 0xFFFF;
 
 pub type Devices = Arc<Mutex<HashMap<String, Device>>>;
-pub type OnRequest = Arc<dyn Fn(Request) + Send + Sync>;
+pub type OnRequest = Arc<dyn Fn(Request) -> Reply + Send + Sync>;
 
 /// Serveurs GlassDrop connectables vus récemment : adresse -> (aléatoire, rssi, vu à).
 fn gatt_candidates() -> &'static Mutex<HashMap<u64, (bool, i16, Instant)>> {
@@ -27,15 +27,14 @@ fn gatt_candidates() -> &'static Mutex<HashMap<u64, (bool, i16, Instant)>> {
     C.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn reply_slot() -> &'static Mutex<Vec<u8>> {
-    static R: OnceLock<Mutex<Vec<u8>>> = OnceLock::new();
-    R.get_or_init(|| Mutex::new(Vec::new()))
+/// Réponses en attente, par appareil : seul celui qui a écrit la demande peut
+/// lire la réponse (elle peut contenir le mot de passe du réseau temporaire).
+fn replies() -> &'static Mutex<HashMap<String, (Vec<u8>, Instant)>> {
+    static R: OnceLock<Mutex<HashMap<String, (Vec<u8>, Instant)>>> = OnceLock::new();
+    R.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Publie la réponse que l'expéditeur viendra lire.
-pub fn set_reply(r: &Reply) {
-    *reply_slot().lock().unwrap() = serde_json::to_vec(r).unwrap_or_default();
-}
+const MAX_REQUEST: usize = 64 * 1024;
 
 fn bytes_of(buf: &IBuffer) -> windows::core::Result<Vec<u8>> {
     let n = buf.Length()? as usize;
@@ -172,12 +171,22 @@ pub fn start(ident: &Identity, devices: Devices, on_request: OnRequest) -> windo
             }
             let buf = parts.entry(peer.clone()).or_default();
             buf.extend_from_slice(body);
+            if buf.len() > MAX_REQUEST || parts.len() > 16 {
+                // Demande trop grande ou trop d'appareils en parallèle : on jette.
+                parts.remove(&peer);
+                return Ok(());
+            }
             if flags & 2 != 0 {
                 let full = parts.remove(&peer).unwrap_or_default();
                 drop(parts);
                 if let Ok(r) = serde_json::from_slice::<Request>(&full) {
                     let cb = on_request.clone();
-                    std::thread::spawn(move || cb(r));
+                    std::thread::spawn(move || {
+                        let rep = cb(r);
+                        let mut all = replies().lock().unwrap();
+                        all.retain(|_, v| v.1.elapsed() < Duration::from_secs(120));
+                        all.insert(peer, (serde_json::to_vec(&rep).unwrap_or_default(), Instant::now()));
+                    });
                 }
             }
         }
@@ -193,7 +202,8 @@ pub fn start(ident: &Identity, devices: Devices, on_request: OnRequest) -> windo
         let deferral = args.GetDeferral()?;
         let req = args.GetRequestAsync()?.get()?;
         let off = req.Offset()? as usize;
-        let data = reply_slot().lock().unwrap().clone();
+        let peer = args.Session()?.DeviceId()?.Id()?.to_string();
+        let data = replies().lock().unwrap().get(&peer).map(|v| v.0.clone()).unwrap_or_default();
         let slice = if off < data.len() { &data[off..] } else { &[][..] };
         req.RespondWithValue(&buffer_of(slice)?)?;
         deferral.Complete()?;

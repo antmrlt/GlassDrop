@@ -6,9 +6,10 @@ use crate::net::{self, Devices};
 use crate::proto::*;
 use crate::wfd;
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -31,11 +32,18 @@ struct Outgoing {
     last: Instant,
 }
 
+/// Transfert accepté dont on attend les fichiers (POST /upload).
 struct Incoming {
-    total: usize,
+    /// Fichiers acceptés (nom, taille) : rien d'autre ne sera écrit.
+    files: Vec<(String, u64)>,
     count: usize,
     from: String,
+    /// Un seul envoi à la fois par jeton.
+    busy: bool,
+    expires: Instant,
 }
+
+const MAX_CONNECTIONS: usize = 24;
 
 pub struct Engine {
     pub ident: Arc<Identity>,
@@ -49,6 +57,9 @@ pub struct Engine {
     wake: Box<dyn Fn() + Send + Sync>,
     pub ble_ok: Mutex<Option<String>>,
     _ble: Mutex<Option<SendBle>>,
+    /// Une seule demande affichée à la fois.
+    asking: AtomicBool,
+    connections: AtomicUsize,
 }
 
 /// Les objets WinRT sont utilisables depuis n'importe quel fil (appartement MTA).
@@ -84,6 +95,8 @@ impl Engine {
             wake: Box::new(wake),
             ble_ok: Mutex::new(None),
             _ble: Mutex::new(None),
+            asking: AtomicBool::new(false),
+            connections: AtomicUsize::new(0),
         });
         net::spawn_responder(ident.clone());
         net::spawn_discovery(ident.clone(), devices.clone());
@@ -91,10 +104,7 @@ impl Engine {
         std::thread::spawn(move || srv.serve());
 
         let eb = e.clone();
-        let on_req: ble::OnRequest = Arc::new(move |req: Request| {
-            let reply = eb.handle_request(req, false);
-            ble::set_reply(&reply);
-        });
+        let on_req: ble::OnRequest = Arc::new(move |req: Request| eb.handle_request(req, false));
         match ble::start(&ident, devices.clone(), on_req) {
             Ok(b) => *e._ble.lock().unwrap() = Some(SendBle(b)),
             Err(err) => *e.ble_ok.lock().unwrap() = Some(format!("Bluetooth indisponible : {}", err.message())),
@@ -104,6 +114,7 @@ impl Engine {
         std::thread::spawn(move || loop {
             std::thread::sleep(Duration::from_secs(4));
             ep.devices.lock().unwrap().retain(|_, d| d.seen.elapsed() < Duration::from_secs(20));
+            ep.incoming.lock().unwrap().retain(|_, i| i.expires > Instant::now());
         });
         e
     }
@@ -151,18 +162,32 @@ impl Engine {
 
     fn handle_request(self: &Arc<Self>, req: Request, via_lan: bool) -> Reply {
         let refuse = Reply { token: req.token.clone(), ok: false, host: None, lan: vec![] };
-        if !matches!(self.status(), Status::Idle | Status::Done { .. }) {
+        if req.validate().is_err() {
             return refuse;
         }
+        // Une seule demande à la fois, et jamais pendant un transfert.
+        if !matches!(self.status(), Status::Idle | Status::Done { .. }) || self.asking.swap(true, Ordering::SeqCst) {
+            return refuse;
+        }
+        let r = self.handle_request_inner(req, via_lan);
+        self.asking.store(false, Ordering::SeqCst);
+        r
+    }
+
+    fn handle_request_inner(self: &Arc<Self>, req: Request, via_lan: bool) -> Reply {
+        let refuse = Reply { token: req.token.clone(), ok: false, host: None, lan: vec![] };
+        let name: String = req.name.chars().filter(|c| !c.is_control()).take(40).collect();
         let total: u64 = req.files.iter().map(|f| f.1).sum();
         let summary = match req.files.len() {
             0 => req.text.clone().unwrap_or_default(),
-            1 => format!("{} · {}", req.files[0].0, human(total)),
+            1 => format!("{} · {}", safe_name(&req.files[0].0), human(total)),
             n => format!("{n} fichiers · {}", human(total)),
         };
         let (tx, rx) = channel();
         *self.decision.lock().unwrap() = Some(tx);
-        self.set(Status::Asking { from: req.name.clone(), kind: if req.kind == "phone" { KIND_PHONE } else { KIND_PC }, summary });
+        self.set(Status::Asking { from: name.clone(), kind: if req.kind == "phone" { KIND_PHONE } else { KIND_PC }, summary });
+        // Acceptation automatique : uniquement dans les versions de test.
+        #[cfg(debug_assertions)]
         if std::env::var("GLASSDROP_AUTO_ACCEPT").is_ok() {
             self.decide(true);
         }
@@ -172,7 +197,6 @@ impl Engine {
             self.set(Status::Idle);
             return refuse;
         }
-        self.incoming.lock().unwrap().insert(req.token.clone(), Incoming { total: req.files.len(), count: 0, from: req.name.clone() });
         self.set(Status::Receiving { name: req.files.first().map(|f| f.0.clone()).unwrap_or_default(), index: 0, total: req.files.len(), got: 0, size: 0 });
 
         if let Some(host) = req.host.clone() {
@@ -181,6 +205,11 @@ impl Engine {
             std::thread::spawn(move || me.pull_all(req, host));
             return Reply { token: refuse.token, ok: true, host: None, lan: lan_ips() };
         }
+        // L'expéditeur va déposer les fichiers : seul ce jeton y est autorisé, 10 min.
+        self.incoming.lock().unwrap().insert(
+            req.token.clone(),
+            Incoming { files: req.files.clone(), count: 0, from: name, busy: false, expires: Instant::now() + Duration::from_secs(600) },
+        );
         if via_lan {
             return Reply { token: refuse.token, ok: true, host: None, lan: lan_ips() };
         }
@@ -193,6 +222,7 @@ impl Engine {
                 Reply { token: refuse.token, ok: true, host: Some(info), lan: lan_ips() }
             }
             Err(e) => {
+                self.incoming.lock().unwrap().remove(&req.token);
                 self.set(Status::Done { ok: false, text: e, folder: None });
                 refuse
             }
@@ -219,7 +249,7 @@ impl Engine {
         for i in 0..total {
             let me = self.clone();
             let mut last = Instant::now() - Duration::from_secs(1);
-            let r = net::pull(addr, &req.token, i, &dir, |name, got, size| {
+            let r = net::pull(addr, &req.token, i, req.files[i].1, &dir, |name, got, size| {
                 if last.elapsed() > Duration::from_millis(40) || got == size {
                     last = Instant::now();
                     me.set(Status::Receiving { name: name.to_string(), index: i, total, got, size });
@@ -229,7 +259,8 @@ impl Engine {
                 return self.set(Status::Done { ok: false, text: e, folder: None });
             }
         }
-        let text = if total > 1 { format!("{total} fichiers reçus de {}", req.name) } else { format!("Reçu de {}", req.name) };
+        let from: String = req.name.chars().filter(|c| !c.is_control()).take(40).collect();
+        let text = if total > 1 { format!("{total} fichiers reçus de {from}") } else { format!("Reçu de {from}") };
         self.set(Status::Done { ok: true, text, folder: Some(dir) });
     }
 
@@ -293,12 +324,11 @@ impl Engine {
             self.outgoing.lock().unwrap().remove(&req.token);
             return Err(format!("{} a refusé", target.name));
         }
-        if let Some(h) = reply.host {
-            // Cas où le destinataire héberge malgré tout : on y dépose les fichiers.
-            let addr = same_subnet_reachable(&reply.lan, h.port)
-                .or_else(|| format!("{}:{}", h.ip, h.port).parse().ok())
-                .ok_or("adresse invalide")?;
-            return self.push_all(addr, &req.token, &files, &target.name);
+        if reply.host.is_some() {
+            // Le PC héberge toujours quand il envoie : un destinataire qui
+            // propose son propre réseau ne suit pas le protocole.
+            self.outgoing.lock().unwrap().remove(&req.token);
+            return Err("réponse inattendue".into());
         }
         // Le destinataire vient chercher les fichiers : on attend la fin.
         self.set(Status::Sending { name: req.files[0].0.clone(), index: 0, total: files.len(), sent: 0, size: req.files[0].1 });
@@ -342,9 +372,16 @@ impl Engine {
     fn serve(self: Arc<Self>) {
         let Ok(l) = TcpListener::bind(("0.0.0.0", PORT)) else { return };
         for s in l.incoming().flatten() {
+            // Seuls les pairs du réseau local (ou du réseau temporaire) sont servis.
+            let local = s.peer_addr().map(|a| is_local_peer(&a.ip())).unwrap_or(false);
+            if !local || self.connections.load(Ordering::SeqCst) >= MAX_CONNECTIONS {
+                continue;
+            }
+            self.connections.fetch_add(1, Ordering::SeqCst);
             let me = self.clone();
             std::thread::spawn(move || {
                 let _ = me.handle_conn(s);
+                me.connections.fetch_sub(1, Ordering::SeqCst);
             });
         }
     }
@@ -353,17 +390,8 @@ impl Engine {
         s.set_read_timeout(Some(Duration::from_secs(30)))?;
         let mut r = BufReader::with_capacity(256 * 1024, s.try_clone()?);
         let mut line = String::new();
-        r.read_line(&mut line)?;
-        let mut h: HashMap<String, String> = HashMap::new();
-        loop {
-            let mut x = String::new();
-            if r.read_line(&mut x)? == 0 || x.trim().is_empty() {
-                break;
-            }
-            if let Some((k, v)) = x.split_once(':') {
-                h.insert(k.trim().to_lowercase(), v.trim().to_string());
-            }
-        }
+        net::read_line_limited(&mut r, &mut line)?;
+        let h: HashMap<String, String> = net::read_headers(&mut r)?;
         let mut parts = line.split_whitespace();
         let (method, path) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
         let respond = |s: &mut TcpStream, code: &str, ctype: &str, body: &[u8]| -> std::io::Result<()> {
@@ -375,7 +403,10 @@ impl Engine {
         match (method, path.split('?').next().unwrap_or("")) {
             ("GET", "/ping") => respond(&mut s, "200 OK", "text/plain", b"GlassDrop"),
             ("POST", "/ask") => {
-                let mut body = vec![0u8; len.min(1 << 20) as usize];
+                if len > 64 * 1024 {
+                    return respond(&mut s, "413 Payload Too Large", "text/plain", b"demande trop grande");
+                }
+                let mut body = vec![0u8; len as usize];
                 r.read_exact(&mut body)?;
                 match serde_json::from_slice::<Request>(&body) {
                     Ok(req) => {
@@ -387,27 +418,47 @@ impl Engine {
             }
             ("POST", "/upload") => {
                 let token = h.get("x-token").cloned().unwrap_or_default();
-                let (index, total, from) = {
-                    let inc = self.incoming.lock().unwrap();
-                    match inc.get(&token) {
-                        Some(i) => (i.count, i.total, i.from.clone()),
-                        None => return respond(&mut s, "403 Forbidden", "text/plain", b"non autorise"),
+                // Le jeton doit être connu, et le fichier doit être le suivant de
+                // la liste acceptée, à la taille exacte annoncée.
+                let (index, total, from, name) = {
+                    let mut inc = self.incoming.lock().unwrap();
+                    let Some(i) = inc.get_mut(&token).filter(|i| !i.busy && i.expires > Instant::now()) else {
+                        return respond(&mut s, "403 Forbidden", "text/plain", b"non autorise");
+                    };
+                    let Some((expected_name, expected_size)) = i.files.get(i.count).cloned() else {
+                        return respond(&mut s, "403 Forbidden", "text/plain", b"non autorise");
+                    };
+                    if h.get("content-length").is_none() || len != expected_size {
+                        return respond(&mut s, "400 Bad Request", "text/plain", b"taille differente de l'annonce");
+                    }
+                    i.busy = true;
+                    (i.count, i.files.len(), i.from.clone(), safe_name(&expected_name))
+                };
+                let release = |me: &Self| {
+                    if let Some(i) = me.incoming.lock().unwrap().get_mut(&token) {
+                        i.busy = false;
                     }
                 };
-                let name = safe_name(&net::percent_decode(h.get("x-filename").map(|s| s.as_str()).unwrap_or("fichier")));
                 let dir = downloads_dir();
-                let path = unique_path(&dir, &name);
-                let tmp = path.with_extension("glassdrop-partiel");
-                let mut out = std::fs::File::create(&tmp)?;
+                let tmp = dir.join(format!(".{}.glassdrop-partiel", random_hex(6)));
+                let mut out = match std::fs::File::create(&tmp) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        release(self);
+                        return Err(e);
+                    }
+                };
                 let mut buf = vec![0u8; 256 * 1024];
                 let mut got = 0u64;
                 let mut last = Instant::now() - Duration::from_secs(1);
                 while got < len {
-                    let n = r.read(&mut buf[..(len - got).min(256 * 1024) as usize])?;
-                    if n == 0 {
+                    let n = match r.read(&mut buf[..(len - got).min(256 * 1024) as usize]) {
+                        Ok(n) => n,
+                        Err(_) => 0,
+                    };
+                    if n == 0 || out.write_all(&buf[..n]).is_err() {
                         break;
                     }
-                    out.write_all(&buf[..n])?;
                     got += n as u64;
                     if last.elapsed() > Duration::from_millis(40) || got == len {
                         last = Instant::now();
@@ -417,16 +468,27 @@ impl Engine {
                 drop(out);
                 if got != len {
                     let _ = std::fs::remove_file(&tmp);
+                    self.incoming.lock().unwrap().remove(&token);
                     self.set(Status::Done { ok: false, text: "transfert interrompu".into(), folder: None });
                     return Ok(());
                 }
-                std::fs::rename(&tmp, &path)?;
+                let path = unique_path(&dir, &name);
+                if let Err(e) = std::fs::rename(&tmp, &path) {
+                    let _ = std::fs::remove_file(&tmp);
+                    release(self);
+                    return Err(e);
+                }
                 respond(&mut s, "200 OK", "text/plain", b"OK")?;
                 let finished = {
                     let mut inc = self.incoming.lock().unwrap();
-                    let e = inc.get_mut(&token).unwrap();
-                    e.count += 1;
-                    e.count >= e.total
+                    match inc.get_mut(&token) {
+                        Some(e) => {
+                            e.count += 1;
+                            e.busy = false;
+                            e.count >= e.files.len()
+                        }
+                        None => false,
+                    }
                 };
                 if finished {
                     self.incoming.lock().unwrap().remove(&token);

@@ -18,7 +18,7 @@ pub fn spawn_responder(ident: Arc<Identity>) {
         let mut buf = [0u8; 512];
         loop {
             if let Ok((n, from)) = sock.recv_from(&mut buf) {
-                if &buf[..n] == b"GLASSDROP_DISCOVER" {
+                if &buf[..n] == b"GLASSDROP_DISCOVER" && crate::proto::is_local_peer(&from.ip()) {
                     let msg = format!("GLASSDROP_HERE|{}|{}|{}|{}", ident.name.replace('|', " "), crate::proto::PORT, ident.id, KIND_PC);
                     let _ = sock.send_to(msg.as_bytes(), from);
                 }
@@ -59,13 +59,16 @@ pub fn discover_once(wait: Duration) -> std::io::Result<Vec<Device>> {
         if let Ok((n, from)) = sock.recv_from(&mut buf) {
             let msg = String::from_utf8_lossy(&buf[..n]).to_string();
             let p: Vec<&str> = msg.trim().split('|').collect();
-            if p.len() >= 3 && p[0] == "GLASSDROP_HERE" {
+            if p.len() >= 3 && p[0] == "GLASSDROP_HERE" && crate::proto::is_local_peer(&from.ip()) {
                 if let Ok(port) = p[2].parse::<u16>() {
-                    let id = p.get(3).map(|s| s.to_string()).unwrap_or_else(|| format!("lan-{}", from.ip()));
+                    if port != crate::proto::PORT {
+                        continue;
+                    }
+                    let id = p.get(3).filter(|s| s.len() == 8 && s.bytes().all(|c| c.is_ascii_hexdigit())).map(|s| s.to_string()).unwrap_or_else(|| format!("lan-{}", from.ip()));
                     let kind = p.get(4).and_then(|k| k.parse().ok()).unwrap_or(2);
                     out.push(Device {
                         id,
-                        name: p[1].to_string(),
+                        name: p[1].chars().filter(|c| !c.is_control()).take(40).collect(),
                         kind,
                         ble: None,
                         ble_random: false,
@@ -109,21 +112,38 @@ pub fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).to_string()
 }
 
-fn read_status_and_headers(stream: &TcpStream) -> Result<(u16, HashMap<String, String>, BufReader<TcpStream>), String> {
-    let mut r = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
-    let mut line = String::new();
-    r.read_line(&mut line).map_err(|_| "pas de réponse".to_string())?;
-    let code = line.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+/// Lit une ligne HTTP de 8 Ko au plus (au-delà : refus, pas d'allocation sans fin).
+pub fn read_line_limited(r: &mut impl BufRead, out: &mut String) -> std::io::Result<usize> {
+    let mut buf = Vec::new();
+    let n = r.by_ref().take(8192).read_until(b'\n', &mut buf)?;
+    if n == 8192 && buf.last() != Some(&b'\n') {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "ligne trop longue"));
+    }
+    out.push_str(&String::from_utf8_lossy(&buf));
+    Ok(n)
+}
+
+/// Lit les en-têtes (100 au plus).
+pub fn read_headers(r: &mut impl BufRead) -> std::io::Result<HashMap<String, String>> {
     let mut headers = HashMap::new();
-    loop {
+    for _ in 0..100 {
         let mut h = String::new();
-        if r.read_line(&mut h).map_err(|e| e.to_string())? == 0 || h.trim().is_empty() {
-            break;
+        if read_line_limited(r, &mut h)? == 0 || h.trim().is_empty() {
+            return Ok(headers);
         }
         if let Some((k, v)) = h.split_once(':') {
             headers.insert(k.trim().to_lowercase(), v.trim().to_string());
         }
     }
+    Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "trop d'en-têtes"))
+}
+
+fn read_status_and_headers(stream: &TcpStream) -> Result<(u16, HashMap<String, String>, BufReader<TcpStream>), String> {
+    let mut r = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
+    let mut line = String::new();
+    read_line_limited(&mut r, &mut line).map_err(|_| "pas de réponse".to_string())?;
+    let code = line.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+    let headers = read_headers(&mut r).map_err(|e| e.to_string())?;
     Ok((code, headers, r))
 }
 
@@ -140,6 +160,9 @@ pub fn ask(addr: SocketAddr, req: &Request) -> Result<Reply, String> {
         return Err(format!("demande refusée ({code})"));
     }
     let len: usize = h.get("content-length").and_then(|l| l.parse().ok()).unwrap_or(0);
+    if len > 64 * 1024 {
+        return Err("réponse trop grande".into());
+    }
     let mut buf = vec![0u8; len];
     r.read_exact(&mut buf).map_err(|e| e.to_string())?;
     serde_json::from_slice(&buf).map_err(|e| e.to_string())
@@ -183,7 +206,7 @@ pub fn push(addr: SocketAddr, token: &str, path: &Path, mut progress: impl FnMut
 }
 
 /// Récupère le fichier n° `i` (GET /pull) dans `dir` ; renvoie le chemin écrit.
-pub fn pull(addr: SocketAddr, token: &str, i: usize, dir: &Path, mut progress: impl FnMut(&str, u64, u64)) -> Result<PathBuf, String> {
+pub fn pull(addr: SocketAddr, token: &str, i: usize, expected: u64, dir: &Path, mut progress: impl FnMut(&str, u64, u64)) -> Result<PathBuf, String> {
     let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(4)).map_err(|_| "appareil injoignable".to_string())?;
     s.set_read_timeout(Some(Duration::from_secs(30))).ok();
     let head = format!("GET /pull?token={token}&i={i} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
@@ -192,10 +215,14 @@ pub fn pull(addr: SocketAddr, token: &str, i: usize, dir: &Path, mut progress: i
     if code != 200 {
         return Err(format!("fichier indisponible ({code})"));
     }
-    let size: u64 = h.get("content-length").and_then(|l| l.parse().ok()).unwrap_or(0);
+    let size: u64 = h.get("content-length").and_then(|l| l.parse().ok()).ok_or("taille manquante")?;
+    // L'expéditeur ne peut pas envoyer plus que ce qui a été accepté.
+    if size != expected {
+        return Err("taille différente de celle annoncée".into());
+    }
     let name = crate::proto::safe_name(&percent_decode(h.get("x-filename").map(|s| s.as_str()).unwrap_or("fichier")));
     let path = crate::proto::unique_path(dir, &name);
-    let tmp = path.with_extension("glassdrop-partiel");
+    let tmp = dir.join(format!(".{}.glassdrop-partiel", crate::proto::random_hex(6)));
     let mut out = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
     let mut buf = vec![0u8; 256 * 1024];
     let mut got = 0u64;

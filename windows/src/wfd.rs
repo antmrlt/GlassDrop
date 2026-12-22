@@ -23,7 +23,9 @@ impl Drop for Hotspot {
 }
 
 /// Démarre le réseau temporaire. Le PC reste connecté à sa box en parallèle.
+/// Le mot de passe (128 bits) est neuf à chaque transfert.
 pub fn host(ident: &Identity) -> Result<Hotspot, String> {
+    let pass = crate::proto::random_hex(16);
     let fail = |e: windows::core::Error| format!("Wi-Fi Direct : {}", e.message());
     let p = WiFiDirectAdvertisementPublisher::new().map_err(fail)?;
     let adv = p.Advertisement().map_err(fail)?;
@@ -32,7 +34,7 @@ pub fn host(ident: &Identity) -> Result<Hotspot, String> {
     legacy.SetIsEnabled(true).map_err(fail)?;
     legacy.SetSsid(&HSTRING::from(ident.ssid())).map_err(fail)?;
     let cred = PasswordCredential::new().map_err(fail)?;
-    cred.SetPassword(&HSTRING::from(ident.wifi_pass.as_str())).map_err(fail)?;
+    cred.SetPassword(&HSTRING::from(pass.as_str())).map_err(fail)?;
     legacy.SetPassphrase(&cred).map_err(fail)?;
     p.Start().map_err(fail)?;
     let t = Instant::now();
@@ -41,7 +43,7 @@ pub fn host(ident: &Identity) -> Result<Hotspot, String> {
             Ok(WiFiDirectAdvertisementPublisherStatus::Started) => {
                 return Ok(Hotspot {
                     publisher: p,
-                    info: HostInfo { ssid: ident.ssid(), pass: ident.wifi_pass.clone(), ip: HOST_IP.into(), port: PORT },
+                    info: HostInfo { ssid: ident.ssid(), pass: pass.clone(), ip: HOST_IP.into(), port: PORT },
                 })
             }
             Ok(WiFiDirectAdvertisementPublisherStatus::Aborted) => return Err("le Wi-Fi Direct a refusé de démarrer".into()),
@@ -90,6 +92,8 @@ impl Drop for Joined {
 
 /// Rejoint le réseau d'un autre appareil (utilisé seulement de PC à PC).
 pub fn join(h: &HostInfo) -> Result<Joined, String> {
+    // Jamais un autre réseau qu'un réseau GlassDrop (protège les profils Wi-Fi existants).
+    h.validate().map_err(|e| e.to_string())?;
     unsafe {
         let mut ver = 0u32;
         let mut handle = HANDLE::default();

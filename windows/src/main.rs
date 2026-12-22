@@ -166,11 +166,6 @@ fn with_app(f: impl FnOnce(&mut App)) {
     });
 }
 
-fn human(n: u64) -> String {
-    let f = n as f64;
-    if f >= 1e9 { format!("{:.1} Go", f / 1e9) } else if f >= 1e6 { format!("{:.1} Mo", f / 1e6) } else { format!("{:.0} Ko", f / 1e3) }
-}
-
 impl App {
     fn go(&mut self, s: State, c: Content) {
         if s != self.state {
@@ -903,6 +898,5 @@ fn main() {
             }
         }
     }
-    let _ = human(0);
     run_overlay();
 }

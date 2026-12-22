@@ -19,7 +19,6 @@ import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
-import java.net.URLDecoder
 import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.SynchronousQueue
@@ -43,10 +42,15 @@ object Engine {
     private var udp: DatagramSocket? = null
     @Volatile private var running = false
     private var decision: SynchronousQueue<Boolean>? = null
-    private val incoming = ConcurrentHashMap<String, IntArray>() // token -> [reçus, total]
-    private val incomingFrom = ConcurrentHashMap<String, String>()
-    private val outgoing = ConcurrentHashMap<String, List<Outgoing>>()
-    private val served = ConcurrentHashMap<String, MutableSet<Int>>()
+    /** Transfert accepté : seuls ces fichiers, à ces tailles, avec ce jeton, pendant 10 min. */
+    private class Incoming(val files: List<Pair<String, Long>>, val from: String, val expires: Long) {
+        var count = 0
+        var busy = false
+    }
+    private val incoming = ConcurrentHashMap<String, Incoming>()
+    private val asking = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val connections = java.util.concurrent.atomic.AtomicInteger(0)
+    private const val MAX_CONNECTIONS = 24
     private var hotspot: Hotspot? = null
     var onReceived: (ReceivedFile) -> Unit = {}
 
@@ -117,11 +121,23 @@ object Engine {
 
     private fun handleRequest(req: Request, viaLan: Boolean): Reply {
         val refuse = Reply(req.token, false)
+        if (!req.valid()) return refuse
+        // Une seule demande à la fois, jamais pendant un transfert.
         if (Hub.island.value !is Island.Ready && Hub.island.value !is Island.Done) return refuse
+        if (!asking.compareAndSet(false, true)) return refuse
+        try {
+            return handleRequestInner(req.copy(name = cleanName(req.name)), viaLan)
+        } finally {
+            asking.set(false)
+        }
+    }
+
+    private fun handleRequestInner(req: Request, viaLan: Boolean): Reply {
+        val refuse = Reply(req.token, false)
         val total = req.files.sumOf { it.second }
         val summary = when (req.files.size) {
             0 -> req.text ?: ""
-            1 -> "${req.files[0].first} · ${human(total)}"
+            1 -> "${safeFileName(req.files[0].first)} · ${human(total)}"
             else -> "${req.files.size} fichiers · ${human(total)}"
         }
         val q = SynchronousQueue<Boolean>()
@@ -135,8 +151,6 @@ object Engine {
             set(Island.Ready)
             return refuse
         }
-        incoming[req.token] = intArrayOf(0, req.files.size)
-        incomingFrom[req.token] = req.name
         Hub.pulse.value += 1
         set(Island.Receiving(req.files.firstOrNull()?.first ?: "", 0, req.files.firstOrNull()?.second ?: 0, req.name))
         val host = req.host
@@ -145,6 +159,9 @@ object Engine {
             Thread { pullAll(req, host) }.start()
             return Reply(req.token, true, null, lanIps())
         }
+        // L'expéditeur va déposer les fichiers : seul ce jeton y est autorisé.
+        incoming.values.removeIf { it.expires < System.currentTimeMillis() }
+        incoming[req.token] = Incoming(req.files, req.name, System.currentTimeMillis() + 600_000)
         if (viaLan) return Reply(req.token, true, null, lanIps())
         // Expéditeur = téléphone, sans réseau commun : on crée un point d'accès.
         return try {
@@ -156,18 +173,20 @@ object Engine {
             }.start()
             Reply(req.token, true, h.info, lanIps())
         } catch (e: Exception) {
+            incoming.remove(req.token)
             done(false, "", e.message ?: "point d'accès impossible")
             refuse
         }
     }
 
-    private fun reachable(ips: List<String>, port: Int): String? = ips.firstOrNull { ip ->
+    private fun reachable(ips: List<String>, port: Int): String? = if (port != PORT) null else ips.take(8).filter { isLocalPeer(it) }.firstOrNull { ip ->
         runCatching { Socket().use { it.connect(InetSocketAddress(ip, port), 900) }; true }.getOrDefault(false)
     }
 
     private fun pullAll(req: Request, host: HostInfo) {
         var joined: Joined? = null
         try {
+            if (!host.ssid.startsWith("DIRECT-GD-")) throw IllegalStateException("réseau temporaire invalide")
             val lanIp = reachable(req.lan, host.port)
             val open: () -> Socket
             if (lanIp != null) {
@@ -187,9 +206,10 @@ object Engine {
                     val status = readLine(input)
                     val h = readHeaders(input)
                     if (!status.contains(" 200 ")) throw IllegalStateException("fichier indisponible")
-                    val name = URLDecoder.decode(h["x-filename"] ?: "fichier", "UTF-8")
                     val size = h["content-length"]?.toLongOrNull() ?: throw IllegalStateException("taille manquante")
-                    save(name, size, input, req.name, i, req.files.size)
+                    // Jamais plus que ce qui a été accepté.
+                    if (size != req.files[i].second) throw IllegalStateException("taille différente de celle annoncée")
+                    save(req.files[i].first, size, input, req.name, i, req.files.size)
                 }
             }
             val msg = if (req.files.size > 1) "${req.files.size} fichiers reçus de ${req.name}" else "Reçu de ${req.name}"
@@ -205,7 +225,7 @@ object Engine {
 
     /** Écrit un fichier reçu dans Téléchargements/GlassDrop. */
     private fun save(rawName: String, size: Long, input: InputStream, from: String, index: Int, total: Int): ReceivedFile {
-        val name = rawName.replace(Regex("[\\\\/:*?\"<>|]"), "_").ifBlank { "fichier" }
+        val name = safeFileName(rawName)
         val free = runCatching { android.os.StatFs(Environment.getExternalStorageDirectory().path).availableBytes }.getOrDefault(Long.MAX_VALUE)
         if (size > free - 50L * 1024 * 1024) throw IllegalStateException("Stockage plein")
         val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(name.substringAfterLast('.', "").lowercase()) ?: "application/octet-stream"
@@ -281,7 +301,7 @@ object Engine {
                     val b = ble ?: throw IllegalStateException("Bluetooth désactivé")
                     reply = b.sendRequest(target, req)
                     if (reply.ok) {
-                        val h = reply.host ?: throw IllegalStateException("réseau temporaire manquant")
+                        val h = reply.host?.takeIf { it.valid() } ?: throw IllegalStateException("réseau temporaire invalide")
                         val lanIp = reachable(reply.lan, h.port)
                         if (lanIp != null) {
                             open = { Socket().apply { connect(InetSocketAddress(lanIp, h.port), 4000) } }
@@ -328,7 +348,8 @@ object Engine {
             val status = readLine(input)
             val h = readHeaders(input)
             if (!status.contains(" 200 ")) throw IllegalStateException("demande refusée")
-            val len = h["content-length"]?.toInt() ?: 0
+            val len = h["content-length"]?.toIntOrNull() ?: 0
+            if (len !in 0..65536) throw IllegalStateException("réponse trop grande")
             val buf = ByteArray(len)
             var off = 0
             while (off < len) { val n = input.read(buf, off, len - off); if (n < 0) break; off += n }
@@ -378,6 +399,7 @@ object Engine {
                 val p = DatagramPacket(buf, buf.size)
                 s.receive(p)
                 val msg = String(p.data, 0, p.length).trim()
+                if (!isLocalPeer(p.address.hostAddress ?: "")) continue
                 if (msg == "GLASSDROP_DISCOVER") {
                     val r = "GLASSDROP_HERE|${Hub.deviceName(ctx).replace('|', ' ')}|$PORT|${Identity.id(ctx)}|$KIND_PHONE".toByteArray()
                     s.send(DatagramPacket(r, r.size, p.address, p.port))
@@ -391,10 +413,10 @@ object Engine {
 
     private fun parseHere(msg: String, from: InetAddress) {
         val p = msg.split('|')
-        if (p.size < 3) return
-        val id = p.getOrNull(3) ?: "lan-${from.hostAddress}"
+        if (p.size < 3 || p[0] != "GLASSDROP_HERE" || p[2] != PORT.toString() || !isLocalPeer(from.hostAddress ?: "")) return
+        val id = p.getOrNull(3)?.takeIf { it.length == 8 && it.all { c -> c.isLetterOrDigit() } } ?: "lan-${from.hostAddress}"
         if (id == Identity.id(ctx)) return
-        seen(Device(id, p[1], p.getOrNull(4)?.toIntOrNull() ?: KIND_PC, lan = "${from.hostAddress}:${p[2]}"))
+        seen(Device(id, cleanName(p[1]), p.getOrNull(4)?.toIntOrNull() ?: KIND_PC, lan = "${from.hostAddress}:$PORT"))
     }
 
     private fun discoverLoop() {
@@ -429,18 +451,27 @@ object Engine {
             server = ss
             while (running) {
                 val c = ss.accept()
-                Thread { runCatching { handle(c) } }.start()
+                // Pairs du réseau local seulement (la boucle locale est réservée aux tests de debug).
+                val peer = c.inetAddress
+                val okPeer = isLocalPeer(peer.hostAddress ?: "") || (peer.isLoopbackAddress && debuggable)
+                if (!okPeer || connections.get() >= MAX_CONNECTIONS) { runCatching { c.close() }; continue }
+                connections.incrementAndGet()
+                Thread { try { runCatching { handle(c) } } finally { connections.decrementAndGet() } }.start()
             }
         } catch (_: Exception) {
         }
     }
 
+    private val debuggable by lazy { (ctx.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0 }
+
+    /** Ligne HTTP de 8 Ko au plus. */
     private fun readLine(input: InputStream): String {
         val sb = StringBuilder()
         while (true) {
             val b = input.read()
             if (b < 0 || b == '\n'.code) break
             if (b != '\r'.code) sb.append(b.toChar())
+            if (sb.length > 8192) throw IllegalStateException("ligne trop longue")
         }
         return sb.toString()
     }
@@ -448,6 +479,7 @@ object Engine {
     private fun readHeaders(input: InputStream): Map<String, String> {
         val h = mutableMapOf<String, String>()
         while (true) {
+            if (h.size > 100) throw IllegalStateException("trop d'en-têtes")
             val line = readLine(input)
             if (line.isEmpty()) break
             val i = line.indexOf(':')
@@ -470,13 +502,13 @@ object Engine {
         val h = readHeaders(input)
         val parts = line.split(' ')
         val method = parts.getOrNull(0) ?: ""
-        val full = parts.getOrNull(1) ?: ""
-        val path = full.substringBefore('?')
+        val path = (parts.getOrNull(1) ?: "").substringBefore('?')
         val len = h["content-length"]?.toLongOrNull() ?: 0L
         when {
             method == "GET" && path == "/ping" -> respond(s, "200 OK", "GlassDrop".toByteArray())
             method == "POST" && path == "/ask" -> {
-                val buf = ByteArray(len.coerceAtMost(1 shl 20).toInt())
+                if (len > 65536) { respond(s, "413 Payload Too Large", "demande trop grande".toByteArray()); return@use }
+                val buf = ByteArray(len.toInt())
                 var off = 0
                 while (off < buf.size) { val n = input.read(buf, off, buf.size - off); if (n < 0) break; off += n }
                 val req = Request.parse(String(buf, 0, off))
@@ -486,13 +518,24 @@ object Engine {
             method == "POST" && path == "/upload" -> {
                 val token = h["x-token"] ?: ""
                 val st = incoming[token]
-                if (st == null) {
+                // Fichier suivant de la liste acceptée, taille exacte, un envoi à la fois.
+                val expected = synchronized(incoming) {
+                    if (st == null || st.busy || st.expires < System.currentTimeMillis()) null
+                    else st.files.getOrNull(st.count)?.also { st.busy = true }
+                }
+                if (st == null || expected == null) {
                     respond(s, "403 Forbidden", "non autorisé".toByteArray()); return@use
                 }
-                val name = URLDecoder.decode(h["x-filename"] ?: "fichier", "UTF-8")
-                val from = incomingFrom[token] ?: URLDecoder.decode(h["x-sender"] ?: "?", "UTF-8")
+                if (h["content-length"] == null || len != expected.second) {
+                    st.busy = false
+                    respond(s, "400 Bad Request", "taille différente de l'annonce".toByteArray()); return@use
+                }
+                val name = safeFileName(expected.first)
+                val from = st.from
+                val index = st.count
+                val total = st.files.size
                 try {
-                    save(name, len, input, from, st[0], st[1])
+                    save(name, len, input, from, index, total)
                 } catch (e: Exception) {
                     val full507 = e.message == "Stockage plein"
                     runCatching { respond(s, if (full507) "507 Insufficient Storage" else "500 Internal Server Error", (e.message ?: "échec").toByteArray()) }
@@ -501,27 +544,14 @@ object Engine {
                     return@use
                 }
                 respond(s, "200 OK", "OK".toByteArray())
-                st[0] += 1
-                if (st[0] >= st[1]) {
+                st.count += 1
+                st.busy = false
+                if (st.count >= total) {
                     incoming.remove(token)
-                    val msg = if (st[1] > 1) "${st[1]} fichiers reçus de $from" else "Reçu de $from"
+                    val msg = if (total > 1) "$total fichiers reçus de $from" else "Reçu de $from"
                     done(true, name, msg)
                     hotspot?.let { hs -> Thread { Thread.sleep(1500); hs.close(); if (hotspot === hs) hotspot = null }.start() }
                 }
-            }
-            method == "GET" && path == "/pull" -> {
-                val q = full.substringAfter('?', "").split('&').mapNotNull { kv -> kv.split('=').takeIf { it.size == 2 }?.let { it[0] to it[1] } }.toMap()
-                val token = q["token"] ?: ""
-                val i = q["i"]?.toIntOrNull() ?: -1
-                val f = outgoing[token]?.getOrNull(i)
-                if (f == null) {
-                    respond(s, "403 Forbidden", "non autorisé".toByteArray()); return@use
-                }
-                val out = s.getOutputStream()
-                out.write("HTTP/1.1 200 OK\r\nContent-Length: ${f.size}\r\nX-Filename: ${URLEncoder.encode(f.name, "UTF-8").replace("+", "%20")}\r\nConnection: close\r\n\r\n".toByteArray())
-                ctx.contentResolver.openInputStream(f.uri)!!.use { it.copyTo(out, 256 * 1024) }
-                out.flush()
-                served.getOrPut(token) { mutableSetOf() }.add(i)
             }
             else -> respond(s, "404 Not Found", "inconnu".toByteArray())
         }

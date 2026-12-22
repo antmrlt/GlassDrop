@@ -34,7 +34,8 @@ class Ble(private val ctx: Context, private val onRequest: (Request) -> Reply) {
     private val manager = ctx.getSystemService(BluetoothManager::class.java)
     private val adapter get() = manager.adapter
     private var server: BluetoothGattServer? = null
-    @Volatile private var reply: ByteArray = ByteArray(0)
+    /** Réponses par appareil : seul l'auteur de la demande peut lire la sienne. */
+    private val replies = ConcurrentHashMap<String, Pair<ByteArray, Long>>()
     private val partial = ConcurrentHashMap<String, ByteArray>()
 
     /** Annonces connectables portant notre service (les PC) : adresse -> (rssi, vu à). */
@@ -132,10 +133,19 @@ class Ble(private val ctx: Context, private val onRequest: (Request) -> Reply) {
                 val key = device.address
                 val prev = if (flags and 1 != 0) ByteArray(0) else (partial[key] ?: ByteArray(0))
                 val all = prev + value.copyOfRange(1, value.size)
+                if (all.size > 64 * 1024 || partial.size > 16) {
+                    partial.remove(key) // demande trop grande ou trop d'appareils à la fois
+                    return
+                }
                 if (flags and 2 != 0) {
                     partial.remove(key)
                     val req = Request.parse(String(all)) ?: return
-                    Thread { reply = onRequest(req).json().toByteArray() }.start()
+                    Thread {
+                        val r = onRequest(req).json().toByteArray()
+                        val now = System.currentTimeMillis()
+                        replies.entries.removeIf { now - it.value.second > 120_000 }
+                        replies[key] = r to now
+                    }.start()
                 } else {
                     partial[key] = all
                 }
@@ -143,7 +153,7 @@ class Ble(private val ctx: Context, private val onRequest: (Request) -> Reply) {
 
             override fun onCharacteristicReadRequest(device: BluetoothDevice, requestId: Int, offset: Int, ch: BluetoothGattCharacteristic) {
                 val data = when (ch.uuid) {
-                    CH_REPLY -> reply
+                    CH_REPLY -> replies[device.address]?.first ?: ByteArray(0)
                     CH_INFO -> "${Identity.id(ctx)}|${KIND_PHONE}|${Hub.deviceName(ctx)}".toByteArray()
                     else -> ByteArray(0)
                 }

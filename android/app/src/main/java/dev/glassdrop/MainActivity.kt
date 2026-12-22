@@ -94,14 +94,13 @@ class MainActivity : ComponentActivity() {
             }
             if (Build.VERSION.SDK_INT <= 32) add(Manifest.permission.ACCESS_FINE_LOCATION)
         }.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
-        if (wanted.isNotEmpty()) requestPermissions(wanted.toTypedArray(), 1)
+        if (wanted.isNotEmpty()) permissions.launch(wanted.toTypedArray())
         ReceiverService.start(this)
         handleShare(intent)
         setContent { Home() }
     }
 
-    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<String>, grantResults: IntArray) {
-        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+    private val permissions = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
         Engine.start(this)
         Engine.restartBle()
     }
@@ -123,7 +122,10 @@ class MainActivity : ComponentActivity() {
                 else @Suppress("DEPRECATION") i.getParcelableArrayListExtra(Intent.EXTRA_STREAM)) ?: emptyList()
             else -> emptyList()
         }
-        if (uris.isNotEmpty()) PendingShare.value = Engine.describe(uris)
+        // Uniquement des content:// : un file:// partagé par une autre app pourrait
+        // désigner les fichiers privés de GlassDrop.
+        val safe = uris.filter { it.scheme == "content" && it.authority != "$packageName.provider" }
+        if (safe.isNotEmpty()) PendingShare.value = Engine.describe(safe)
     }
 
     override fun onResume() {
@@ -149,7 +151,7 @@ fun Home() {
     var pickFor by remember { mutableStateOf<Device?>(null) }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         val d = pickFor
-        if (d != null && uris.isNotEmpty()) Engine.send(d, Engine.describe(uris))
+        if (d != null && uris.isNotEmpty()) Engine.send(d, Engine.describe(uris.filter { it.scheme == "content" }))
         pickFor = null
     }
     val nearby = devices.values.sortedWith(compareByDescending<Device> { it.lan != null }.thenByDescending { it.rssi })

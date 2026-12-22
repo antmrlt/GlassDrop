@@ -19,6 +19,12 @@ val CH_REPLY: UUID = UUID.fromString("6f1d0003-5a1e-4c1a-9d2b-676c61737364")
 val CH_INFO: UUID = UUID.fromString("6f1d0004-5a1e-4c1a-9d2b-676c61737364")
 
 data class HostInfo(val ssid: String, val pass: String, val ip: String, val port: Int) {
+    /** Réseau temporaire plausible (SSID court, mot de passe WPA2, port GlassDrop, adresse locale). */
+    fun valid(): Boolean =
+        ssid.isNotEmpty() && ssid.toByteArray().size <= 32 && ssid.none { it.isISOControl() } &&
+            pass.length in 8..63 && pass.all { it.code in 0x20..0x7e } &&
+            port == PORT && (ip.isEmpty() || isLocalPeer(ip))
+
     fun json() = JSONObject().put("ssid", ssid).put("pass", pass).put("ip", ip).put("port", port)
 
     companion object {
@@ -74,6 +80,32 @@ data class Reply(val token: String, val ok: Boolean, val host: HostInfo? = null,
         }.getOrNull()
     }
 }
+
+const val MAX_FILES = 1000
+
+/** Rejette les demandes malformées ou abusives. */
+fun Request.valid(): Boolean =
+    token.length in 16..64 && token.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' } &&
+        files.size <= MAX_FILES && (files.isNotEmpty() || text != null) &&
+        files.all { it.first.length <= 1024 && it.second >= 0 } &&
+        name.length <= 64 && (text?.length ?: 0) <= 4096 && lan.size <= 8 &&
+        (host?.valid() ?: true)
+
+/** Adresse d'un pair acceptable : réseau privé ou lien local, jamais Internet ni la boucle locale. */
+fun isLocalPeer(ip: String): Boolean {
+    val p = ip.removePrefix("::ffff:").split('.')
+    if (p.size != 4) return ip.lowercase().startsWith("fe80:")
+    val b = p.map { it.toIntOrNull() ?: return false }
+    if (b.any { it !in 0..255 }) return false
+    return b[0] == 10 || (b[0] == 172 && b[1] in 16..31) || (b[0] == 192 && b[1] == 168) || (b[0] == 169 && b[1] == 254)
+}
+
+/** Nom affiché venant d'un autre appareil : sans caractères de contrôle, 40 caractères. */
+fun cleanName(n: String): String = n.filter { !it.isISOControl() && it != '\u202E' }.take(40).ifBlank { "Appareil" }
+
+/** Nom de fichier sûr : pas de dossier, pas de nom caché, longueur bornée. */
+fun safeFileName(n: String): String =
+    n.replace(Regex("[\\\\/:*?\"<>|\\p{Cntrl}\u202E]"), "_").take(200).trim().trimStart('.').trimEnd('.', ' ').ifBlank { "fichier" }
 
 /** Appareil vu à proximité (Bluetooth et/ou même réseau). */
 data class Device(
