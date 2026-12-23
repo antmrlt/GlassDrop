@@ -860,6 +860,7 @@ fn tray_menu(hwnd: HWND) {
             let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 1, PCWSTR(label.as_ptr()));
         }
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(menu, MF_STRING, 5, w!("Ouvrir l'étagère"));
         let _ = AppendMenuW(menu, MF_STRING, 3, w!("Ouvrir le dossier des fichiers reçus"));
         // Apparence : verre, givre, dispersion.
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
@@ -907,6 +908,9 @@ fn tray_menu(hwnd: HWND) {
                 a.rest();
             });
         }
+        if cmd.0 == 5 {
+            open_shelf();
+        }
         if cmd.0 == 3 {
             let _ = std::process::Command::new("explorer").arg(proto::downloads_dir()).spawn();
         }
@@ -916,6 +920,19 @@ fn tray_menu(hwnd: HWND) {
             let _ = DestroyWindow(hwnd);
         }
     }
+}
+
+/// Ouvre l'étagère depuis l'icône de la barre des tâches (même vide). Elle
+/// reste ouverte quelques secondes, le temps d'y amener la souris.
+fn open_shelf() {
+    with_app(|a| {
+        if matches!(a.state, State::Idle | State::ShelfTab | State::Shelf) {
+            a.shelf_hover = ShelfHit::None;
+            a.outside_since = Some(Instant::now() + Duration::from_secs(3));
+            let c = a.shelf_content();
+            a.go(State::Shelf, c);
+        }
+    });
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -985,7 +1002,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_APP_TRAY => {
             let ev = (lp.0 & 0xffff) as u32;
-            if ev == WM_RBUTTONUP || ev == WM_LBUTTONUP {
+            if ev == WM_LBUTTONUP {
+                open_shelf();
+            } else if ev == WM_RBUTTONUP {
                 tray_menu(hwnd);
             }
             LRESULT(0)
@@ -1249,6 +1268,7 @@ fn render_to_png(state: &str, out: &str) {
             },
             None,
         ),
+        "shelf-empty" => (State::Shelf, Content::Shelf { files: vec![], devices: vec![], hover: ShelfHit::None }, None),
         "ask" => (State::Ask, Content::Ask { from: "Pixel 8".into(), phone: true, summary: "vacances.jpg · 4,2 Mo".into(), hover: 2 }, None),
         "sending" => (
             State::Sending,

@@ -912,13 +912,19 @@ fn draw_content(pix: &mut Pixmap, g: &Pill, f: &Frame, fonts: &Fonts, clip: &Mas
             icon_tray(pix, hx + 10.0 * s, g.y + 30.0 * s + lift, s * 0.9, a, clip);
             draw_text(pix, &fonts.bold, "Étagère", 15.0 * s, hx + 28.0 * s, g.y + 35.0 * s + lift, fg(), a, Some(clip));
             let tw = text_width(&fonts.bold, "Étagère", 15.0 * s);
-            let n = if files.len() == 1 { "1 fichier".to_string() } else { format!("{} fichiers", files.len()) };
+            let n = match files.len() { 0 => "vide".to_string(), 1 => "1 fichier".to_string(), k => format!("{k} fichiers") };
             text_soft(pix, &fonts.semi, &n, 13.0 * s, hx + 36.0 * s + tw, g.y + 35.0 * s + lift, a, clip);
             if !files.is_empty() {
                 let (x, y, w, h) = tr(shelf_clear_btn(cxl, top));
                 glass_bubble(pix, x, y, w, h, h / 2.0, if *hover == ShelfHit::Clear { 0.9 } else { 0.4 }, a, clip);
                 let lw = text_width(&fonts.semi, "Vider", 13.0 * s);
                 draw_text(pix, &fonts.semi, "Vider", 13.0 * s, x + (w - lw) / 2.0, y + h / 2.0 + 4.5 * s, fg(), a, Some(clip));
+            }
+            if files.is_empty() {
+                let t = "Glissez un fichier vers le haut de l'écran pour le garder ici";
+                let t = ellipsize(&fonts.semi, t, 14.0 * s, g.w - 48.0 * s);
+                let lw = text_width(&fonts.semi, &t, 14.0 * s);
+                text_soft(pix, &fonts.semi, &t, 14.0 * s, g.x + (g.w - lw) / 2.0, g.y + 100.0 * s + lift, a, clip);
             }
             // Vignettes des fichiers (la dernière résume le reste).
             let shown = files.len().min(SHELF_TILES);
@@ -949,7 +955,8 @@ fn draw_content(pix: &mut Pixmap, g: &Pill, f: &Frame, fonts: &Fonts, clip: &Mas
             // Appareils proches : un clic envoie toute l'étagère.
             let ly = g.y + 170.0 * s + lift;
             if devices.is_empty() {
-                let t = ellipsize(&fonts.semi, "Aucun appareil à proximité · faites glisser un fichier pour le reprendre", 13.0 * s, g.w - 48.0 * s);
+                let msg = if files.is_empty() { "Aucun appareil à proximité" } else { "Aucun appareil à proximité · faites glisser un fichier pour le reprendre" };
+                let t = ellipsize(&fonts.semi, msg, 13.0 * s, g.w - 48.0 * s);
                 text_soft(pix, &fonts.semi, &t, 13.0 * s, g.x + 24.0 * s, ly, a, clip);
             } else {
                 text_soft(pix, &fonts.semi, "Envoyer à", 13.0 * s, g.x + 24.0 * s, ly, a, clip);
