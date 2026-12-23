@@ -355,8 +355,13 @@ impl App {
                     self.go(State::Shelf, c);
                 }
                 State::Idle | State::ShelfTab => self.rest(),
-                // Les messages de fin (étagère, erreurs) reviennent seuls au repos.
-                State::Done => {}
+                // Message de fin : le moteur l'a déjà effacé (2,6 s, ou 5 s avec
+                // un dossier à ouvrir) ; on laisse au moins 1,6 s de lecture.
+                State::Done => {
+                    if self.state_at.elapsed() > Duration::from_millis(1600) {
+                        self.rest();
+                    }
+                }
                 _ => self.rest(),
             }
             return;
