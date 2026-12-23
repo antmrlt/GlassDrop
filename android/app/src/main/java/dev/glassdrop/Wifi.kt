@@ -100,9 +100,12 @@ object Wifi {
         val end = System.currentTimeMillis() + waitMs
         while (System.currentTimeMillis() < end) {
             val ifs = runCatching { NetworkInterface.getNetworkInterfaces()?.toList() }.getOrNull().orEmpty()
-            val ip = ifs.filter { runCatching { it.isUp }.getOrDefault(false) && Regex("^(ap|swlan|softap|wlan[1-9])").containsMatchIn(it.name) }
-                .flatMap { it.inetAddresses.toList() }
-                .firstOrNull { it is Inet4Address && it.isSiteLocalAddress }
+                .filter { runCatching { it.isUp }.getOrDefault(false) }
+            fun v4(i: NetworkInterface) = i.inetAddresses.toList().filterIsInstance<Inet4Address>().filter { it.isSiteLocalAddress }
+            // Interface dédiée au point d'accès si elle existe ; sinon (Huawei…)
+            // wlan0 bascule en point d'accès : son adresse finit alors par .1.
+            val ip = ifs.filter { Regex("^(ap|swlan|softap|wlan[1-9])").containsMatchIn(it.name) }.flatMap { v4(it) }.firstOrNull()
+                ?: ifs.filter { it.name.startsWith("wlan") }.flatMap { v4(it) }.firstOrNull { it.address[3] == 1.toByte() }
             if (ip != null) return ip.hostAddress
             Thread.sleep(250)
         }
