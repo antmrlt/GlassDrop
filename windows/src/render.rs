@@ -204,7 +204,6 @@ pub fn render(f: &Frame, bd: &Backdrop, fonts: &Fonts) -> Pixmap {
 
     if pw > 2.0 && ph > 2.0 && py0 + ph > 0.0 {
         let g = Pill { x: px0, y: py0, w: pw, h: ph, r: pr };
-        draw_shadow(&mut pix, &g, s);
         if f.look.glass {
             draw_glass(&mut pix, &g, bd, s, &f.look);
         } else {
@@ -288,26 +287,6 @@ fn blend(data: &mut [u8], i: usize, r: f32, g: f32, b: f32, a: f32) {
     data[i + 1] = (g * 255.0 + data[i + 1] as f32 * inv).min(255.0) as u8;
     data[i + 2] = (b * 255.0 + data[i + 2] as f32 * inv).min(255.0) as u8;
     data[i + 3] = (a * 255.0 + data[i + 3] as f32 * inv).min(255.0) as u8;
-}
-
-fn draw_shadow(pix: &mut Pixmap, g: &Pill, s: f32) {
-    let (w, h) = (pix.width() as i32, pix.height() as i32);
-    let off = Pill { y: g.y + 9.0 * s, ..*g };
-    let spread = 26.0 * s;
-    let x0 = ((g.x - spread) as i32).max(0);
-    let x1 = ((g.x + g.w + spread) as i32).min(w);
-    let y0 = (g.y as i32).max(0);
-    let y1 = ((g.y + g.h + spread + 9.0 * s) as i32).min(h);
-    let data = pix.data_mut();
-    for y in y0..y1 {
-        for x in x0..x1 {
-            let (d, _, _) = off.sdf(x as f32 + 0.5, y as f32 + 0.5);
-            let a = 0.16 * (1.0 - smoothstep(-8.0 * s, spread, d));
-            if a > 0.002 {
-                blend(data, ((y * w + x) * 4) as usize, 0.07 * a, 0.05 * a, 0.16 * a, a);
-            }
-        }
-    }
 }
 
 /// Flou par boîte séparable (3 passes ≈ gaussien) sur une image RGB f32.
@@ -589,11 +568,6 @@ pub fn ellipsize(font: &Font, text: &str, size: f32, max_w: f32) -> String {
 }
 
 pub fn draw_text(pix: &mut Pixmap, font: &Font, text: &str, size: f32, x: f32, baseline: f32, color: [u8; 3], alpha: f32, clip: Option<&Mask>) {
-    // Texte blanc sur verre clair : petite ombre pour rester lisible.
-    if color == WHITE && dark() {
-        let o = (size / 14.0).max(1.0);
-        draw_text_raw(pix, font, text, size, x, baseline + o, [10, 6, 30], alpha * 0.38, clip);
-    }
     draw_text_raw(pix, font, text, size, x, baseline, color, alpha, clip);
 }
 
