@@ -166,6 +166,8 @@ struct App {
     shelf_sending: bool,
     /// Le curseur a quitté l'étagère ouverte à cet instant.
     outside_since: Option<Instant>,
+    /// Souris immobile contre le bord haut, au centre, depuis…
+    edge_since: Option<Instant>,
     /// Bouton enfoncé sur une vignette : (index, x, y) écran.
     press: Option<(usize, i32, i32)>,
     /// Un fichier est en train d'être glissé hors de l'étagère.
@@ -347,13 +349,10 @@ impl App {
         let status = self.engine.status();
         if matches!(status, Status::Idle) {
             match self.state {
+                // Reste ouverte même vide : elle se referme quand la souris s'éloigne.
                 State::Shelf => {
                     let c = self.shelf_content();
-                    if self.shelf.is_empty() {
-                        self.rest();
-                    } else {
-                        self.go(State::Shelf, c);
-                    }
+                    self.go(State::Shelf, c);
                 }
                 State::Idle | State::ShelfTab => self.rest(),
                 // Les messages de fin (étagère, erreurs) reviennent seuls au repos.
@@ -421,6 +420,23 @@ impl App {
         }
         // Étagère : la languette s'ouvre au survol, se referme quand on s'éloigne.
         let (lx, ly) = self.logical(pt.x, pt.y);
+        // Souris plaquée en haut au centre : ouvre l'étagère, même vide.
+        let at_edge = !lbtn && ly < 3.0 && (lx - CX).abs() < 90.0;
+        if self.state == State::Idle && at_edge {
+            match self.edge_since {
+                Some(t) if t.elapsed() > Duration::from_millis(250) => {
+                    self.edge_since = None;
+                    self.shelf_hover = ShelfHit::None;
+                    self.outside_since = None;
+                    let c = self.shelf_content();
+                    self.go(State::Shelf, c);
+                }
+                Some(_) => {}
+                None => self.edge_since = Some(Instant::now()),
+            }
+        } else {
+            self.edge_since = None;
+        }
         match self.state {
             State::ShelfTab if !lbtn && !self.dragging_out => {
                 let g = geom(State::ShelfTab);
@@ -1096,6 +1112,7 @@ fn run_overlay() {
             shelf_hover: ShelfHit::None,
             shelf_sending: false,
             outside_since: None,
+            edge_since: None,
             press: None,
             dragging_out: false,
             look: load_look(),
