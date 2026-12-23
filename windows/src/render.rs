@@ -5,6 +5,8 @@
 //! texte. Le résultat est un Pixmap RGBA prémultiplié prêt pour
 //! UpdateLayeredWindow.
 
+use std::cell::Cell;
+
 use fontdue::{Font, FontSettings};
 use tiny_skia::{
     Color, FillRule, GradientStop, LinearGradient, Mask, Paint, Path, PathBuilder, Pixmap, Point,
@@ -13,11 +15,28 @@ use tiny_skia::{
 
 pub const INK: [u8; 3] = [0x14, 0x14, 0x1a];
 pub const INK_SOFT: [u8; 3] = [0x3d, 0x3b, 0x4a];
+const WHITE: [u8; 3] = [255, 255, 255];
+
+thread_local! {
+    /// Fond sombre sous le verre : contenu blanc (comme les maquettes).
+    /// Fond clair : encre sombre, sinon le texte disparaîtrait.
+    static DARK: Cell<bool> = const { Cell::new(true) };
+}
+fn dark() -> bool {
+    DARK.with(|d| d.get())
+}
+/// Couleur principale du contenu.
+fn fg() -> [u8; 3] {
+    if dark() { WHITE } else { INK }
+}
+/// Couleur secondaire et son opacité.
+fn soft() -> ([u8; 3], f32) {
+    if dark() { (WHITE, 0.8) } else { (INK_SOFT, 1.0) }
+}
 
 pub struct Fonts {
     pub bold: Font,
     pub semi: Font,
-    pub regular: Font,
 }
 
 impl Fonts {
@@ -36,7 +55,6 @@ impl Fonts {
         Fonts {
             bold: load(&["segoeuib.ttf", "arialbd.ttf"]),
             semi: load(&["seguisb.ttf", "segoeuib.ttf", "arialbd.ttf"]),
-            regular: load(&["segoeui.ttf", "arial.ttf"]),
         }
     }
 }
@@ -45,13 +63,24 @@ impl Fonts {
 pub enum Content {
     None,
     Peek { label: String },
-    Near { title: String, sub: String, ok: bool },
     /// Zone de dépôt avec les appareils proches ; `hover` = bulle sous le curseur.
     Pick { title: String, chips: Vec<Chip>, hover: Option<usize> },
     /// Quelqu'un veut nous envoyer quelque chose. hover : 0 rien, 1 Refuser, 2 Accepter.
     Ask { from: String, phone: bool, summary: String, hover: u8 },
     Sending { name: String, progress: f32, right: String },
     Done { ok: bool, text: String },
+    /// Languette visible en haut de l'écran tant que l'étagère n'est pas vide.
+    ShelfTab { count: usize },
+    /// Étagère ouverte : fichiers mis de côté et appareils proches.
+    Shelf { files: Vec<String>, devices: Vec<Chip>, hover: ShelfHit },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ShelfHit {
+    None,
+    Clear,
+    Tile(usize),
+    Device(usize),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -60,6 +89,43 @@ pub struct Chip {
     pub phone: bool,
     /// Vu sur le même réseau (sinon par Bluetooth).
     pub lan: bool,
+    /// Bulle "Étagère" : garder les fichiers pour plus tard.
+    pub shelf: bool,
+}
+
+// Étagère ouverte : 520 × 200 logiques, centrée en haut.
+pub const SHELF_W: f32 = 520.0;
+pub const SHELF_H: f32 = 200.0;
+pub const SHELF_TILES: usize = 5;
+pub const SHELF_DEVICES: usize = 3;
+type Rect = (f32, f32, f32, f32);
+pub fn shelf_clear_btn(cx: f32, top: f32) -> Rect {
+    (cx + SHELF_W / 2.0 - 20.0 - 72.0, top + 14.0, 72.0, 30.0)
+}
+pub fn shelf_tile(cx: f32, top: f32, i: usize) -> Rect {
+    (cx - SHELF_W / 2.0 + 20.0 + i as f32 * 96.0, top + 52.0, 88.0, 84.0)
+}
+pub fn shelf_device(cx: f32, top: f32, i: usize) -> Rect {
+    (cx - SHELF_W / 2.0 + 112.0 + i as f32 * 132.0, top + 148.0, 124.0, 34.0)
+}
+fn inside(r: Rect, x: f32, y: f32) -> bool {
+    x >= r.0 && x <= r.0 + r.2 && y >= r.1 && y <= r.1 + r.3
+}
+pub fn shelf_hit(cx: f32, top: f32, files: usize, devices: usize, x: f32, y: f32) -> ShelfHit {
+    if files > 0 && inside(shelf_clear_btn(cx, top), x, y) {
+        return ShelfHit::Clear;
+    }
+    for i in 0..files.min(SHELF_TILES) {
+        if inside(shelf_tile(cx, top, i), x, y) {
+            return ShelfHit::Tile(i);
+        }
+    }
+    for i in 0..devices.min(SHELF_DEVICES) {
+        if inside(shelf_device(cx, top, i), x, y) {
+            return ShelfHit::Device(i);
+        }
+    }
+    ShelfHit::None
 }
 
 /// Centres des bulles d'appareils, en unités logiques.
@@ -100,6 +166,24 @@ pub struct Frame<'a> {
     pub ripple: Option<(f32, f32, f32, f32, f32, f32)>,
     /// Rend toute la fenêtre "attrapable" (alpha 1/255) pour recevoir le glisser.
     pub catch_all: bool,
+    pub look: Look,
+}
+
+/// Réglages de l'effet, choisis dans le menu de la barre des tâches.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Look {
+    /// Verre liquide ; sinon pilule unie et opaque.
+    pub glass: bool,
+    /// Givre : rayon du flou en unités logiques (0 = verre parfaitement clair).
+    pub frost: f32,
+    /// Dispersion : écart entre rouge et bleu dans la bande de réfraction (0..1).
+    pub dispersion: f32,
+}
+
+impl Default for Look {
+    fn default() -> Self {
+        Look { glass: true, frost: 3.0, dispersion: 0.0 }
+    }
 }
 
 pub fn render(f: &Frame, bd: &Backdrop, fonts: &Fonts) -> Pixmap {
@@ -121,7 +205,11 @@ pub fn render(f: &Frame, bd: &Backdrop, fonts: &Fonts) -> Pixmap {
     if pw > 2.0 && ph > 2.0 && py0 + ph > 0.0 {
         let g = Pill { x: px0, y: py0, w: pw, h: ph, r: pr };
         draw_shadow(&mut pix, &g, s);
-        draw_glass(&mut pix, &g, bd, s);
+        if f.look.glass {
+            draw_glass(&mut pix, &g, bd, s, &f.look);
+        } else {
+            draw_solid(&mut pix, &g);
+        }
         draw_rim(&mut pix, &g, s);
         if f.content_alpha > 0.01 {
             if let Some(path) = rrect(g.x, g.y, g.w, g.h, g.r) {
@@ -214,7 +302,7 @@ fn draw_shadow(pix: &mut Pixmap, g: &Pill, s: f32) {
     for y in y0..y1 {
         for x in x0..x1 {
             let (d, _, _) = off.sdf(x as f32 + 0.5, y as f32 + 0.5);
-            let a = 0.22 * (1.0 - smoothstep(-8.0 * s, spread, d));
+            let a = 0.16 * (1.0 - smoothstep(-8.0 * s, spread, d));
             if a > 0.002 {
                 blend(data, ((y * w + x) * 4) as usize, 0.07 * a, 0.05 * a, 0.16 * a, a);
             }
@@ -270,7 +358,18 @@ fn blur_line(line: &mut [[f32; 3]], tmp: &mut [[f32; 3]], r: usize) {
     line.copy_from_slice(tmp);
 }
 
-fn draw_glass(pix: &mut Pixmap, g: &Pill, bd: &Backdrop, s: f32) {
+/// Sans verre : pilule sombre et opaque, contenu en blanc.
+fn draw_solid(pix: &mut Pixmap, g: &Pill) {
+    DARK.with(|d| d.set(true));
+    if let Some(p) = rrect(g.x, g.y, g.w, g.h, g.r) {
+        let mut paint = Paint::default();
+        paint.anti_alias = true;
+        paint.set_color(Color::from_rgba8(24, 22, 32, 248));
+        pix.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
+    }
+}
+
+fn draw_glass(pix: &mut Pixmap, g: &Pill, bd: &Backdrop, s: f32, look: &Look) {
     let (w, h) = (pix.width() as i32, pix.height() as i32);
     let margin = (24.0 * s) as i32;
     // Région de fond à flouter (pilule + marge pour la réfraction).
@@ -293,7 +392,27 @@ fn draw_glass(pix: &mut Pixmap, g: &Pill, bd: &Backdrop, s: f32) {
             ];
         }
     }
-    box_blur(&mut img, rw, rh, (7.0 * s).round() as usize);
+    // Verre presque clair : à peine flouté, pour que la réfraction se voie.
+    box_blur(&mut img, rw, rh, (look.frost * s).round().max(0.0) as usize);
+
+    // Clarté moyenne du fond sous la pilule → couleur du contenu (avec hystérésis).
+    let (mut sum, mut n) = (0.0f32, 0u32);
+    let step = (4.0 * s).max(2.0) as usize;
+    for y in ((g.y.max(0.0) as usize)..((g.y + g.h) as usize).min(ry1 as usize)).step_by(step) {
+        for x in ((g.x.max(0.0) as usize)..((g.x + g.w) as usize).min(rx1 as usize)).step_by(step) {
+            if g.sdf(x as f32, y as f32).0 < 0.0 && x >= rx0 as usize && y >= ry0 as usize {
+                let p = img[(y - ry0 as usize) * rw + x - rx0 as usize];
+                sum += 0.299 * p[0] + 0.587 * p[1] + 0.114 * p[2];
+                n += 1;
+            }
+        }
+    }
+    if n > 0 {
+        let lum = sum / n as f32;
+        let was = dark();
+        DARK.with(|d| d.set(if was { lum < 0.66 } else { lum < 0.56 }));
+    }
+    let is_dark = dark();
 
     let sample = |x: f32, y: f32| -> [f32; 3] {
         let fx = (x - rx0 as f32 - 0.5).clamp(0.0, rw as f32 - 1.001);
@@ -309,11 +428,17 @@ fn draw_glass(pix: &mut Pixmap, g: &Pill, bd: &Backdrop, s: f32) {
         o
     };
 
-    let band = (20.0 * s).min(g.h * 0.5).min(g.w * 0.5);
+    // Bande de réfraction près du bord : le décor y est tiré vers l'intérieur
+    // (comme une carte de déplacement feDisplacementMap), puis voile blanc
+    // très léger, reflet en haut et halo intérieur.
+    let band = (22.0 * s).min(g.h * 0.5).min(g.w * 0.5);
+    let glow = 14.0 * s;
     let x0 = (g.x as i32).max(0);
     let x1 = ((g.x + g.w).ceil() as i32).min(w);
     let y0 = (g.y as i32).max(0);
     let y1 = ((g.y + g.h).ceil() as i32).min(h);
+    let base = if is_dark { 0.05 } else { 0.14 };
+    let dim = if is_dark { 0.9 } else { 1.0 };
     let data = pix.data_mut();
     for y in y0..y1 {
         for x in x0..x1 {
@@ -324,22 +449,35 @@ fn draw_glass(pix: &mut Pixmap, g: &Pill, bd: &Backdrop, s: f32) {
                 continue;
             }
             let depth = -d;
-            let mut t = 0.0;
             let (mut sx, mut sy) = (px, py);
+            let mut c;
             if depth < band {
-                t = 1.0 - depth.max(0.0) / band;
-                // Lentille : près du bord on va chercher le fond plus à
-                // l'intérieur, ce qui "tord" le décor comme du verre épais.
-                let off = t * t * band * 0.95;
+                let t = 1.0 - depth.max(0.0) / band;
+                let off = t * t * t * band * 0.85;
                 sx -= nx * off;
                 sy -= ny * off;
+                c = sample(sx, sy);
+                if look.dispersion > 0.0 {
+                    // Le rouge est moins dévié que le bleu : franges colorées sur le bord.
+                    let k = look.dispersion * 0.45;
+                    c[0] = sample(px - nx * off * (1.0 - k), py - ny * off * (1.0 - k))[0];
+                    c[2] = sample(px - nx * off * (1.0 + k), py - ny * off * (1.0 + k))[2];
+                }
+            } else {
+                c = sample(sx, sy);
             }
-            let mut c = sample(sx, sy);
             let lum = 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
             let vy = ((py - g.y) / g.h).clamp(0.0, 1.0);
-            let tint = 0.34 + 0.14 * (1.0 - vy) + 0.28 * t * t * t;
+            // Reflet du haut : 22 % → 5 % à 30 % de la hauteur → 0 à 56 %.
+            let top = if vy < 0.3 { 0.22 - 0.17 * vy / 0.3 } else { (0.05 * (1.0 - (vy - 0.3) / 0.26)).max(0.0) };
+            let inner = 0.16 * (1.0 - smoothstep(0.0, glow, depth));
+            let bottom = 0.28 * (1.0 - smoothstep(0.0, 9.0 * s, g.y + g.h - py)) * smoothstep(0.0, glow, depth.max(0.0) + 4.0 * s);
+            let tint = (base + top + inner + bottom).min(0.6);
+            // Sur fond sombre, les zones très claires sont adoucies pour que le
+            // texte blanc reste lisible.
+            let calm = if is_dark { 1.0 - 0.38 * smoothstep(0.42, 0.95, lum) } else { 1.0 };
             for k in 0..3 {
-                let v = (lum + (c[k] - lum) * 1.55) * 1.05;
+                let v = (lum + (c[k] - lum) * 1.7) * dim * calm;
                 c[k] = (v * (1.0 - tint) + tint).clamp(0.0, 1.0);
             }
             blend(data, ((y * w + x) * 4) as usize, c[0] * cov, c[1] * cov, c[2] * cov, cov);
@@ -360,23 +498,34 @@ fn white_gradient(y0: f32, y1: f32, a0: f32, a1: f32) -> Option<tiny_skia::Shade
     )
 }
 
+/// Liseré spéculaire en diagonale : vif en haut à gauche et en bas à droite.
+fn rim_shader(x: f32, y: f32, w: f32, h: f32, a: f32) -> Option<tiny_skia::Shader<'static>> {
+    let st = |o: f32, k: f32| GradientStop::new(o, Color::from_rgba(1.0, 1.0, 1.0, (k * a).clamp(0.0, 1.0)).unwrap());
+    LinearGradient::new(
+        Point::from_xy(x, y),
+        Point::from_xy(x + w.min(h * 3.0), y + h),
+        vec![st(0.0, 1.0), st(0.24, 0.55), st(0.5, 0.22), st(0.76, 0.5), st(1.0, 0.95)],
+        SpreadMode::Pad,
+        Transform::identity(),
+    )
+}
+
 fn draw_rim(pix: &mut Pixmap, g: &Pill, s: f32) {
     // Liseré sombre très léger pour détacher le verre des fonds clairs.
     if let Some(p) = rrect(g.x - 0.5, g.y - 0.5, g.w + 1.0, g.h + 1.0, g.r + 0.5) {
         let mut paint = Paint::default();
-        paint.set_color(Color::from_rgba8(20, 16, 40, 22));
+        paint.set_color(Color::from_rgba8(20, 16, 40, if dark() { 26 } else { 40 }));
         paint.anti_alias = true;
         pix.stroke_path(&p, &paint, &Stroke { width: 1.0 * s, ..Default::default() }, Transform::identity(), None);
     }
-    // Reflet blanc : fort en haut, discret en bas.
-    let inset = 0.9 * s;
+    let inset = 0.75 * s;
     if let Some(p) = rrect(g.x + inset, g.y + inset, g.w - 2.0 * inset, g.h - 2.0 * inset, (g.r - inset).max(0.0)) {
         let mut paint = Paint::default();
         paint.anti_alias = true;
-        if let Some(sh) = white_gradient(g.y, g.y + g.h, 0.98, 0.35) {
+        if let Some(sh) = rim_shader(g.x, g.y, g.w, g.h, 1.0) {
             paint.shader = sh;
         }
-        pix.stroke_path(&p, &paint, &Stroke { width: 1.6 * s, ..Default::default() }, Transform::identity(), None);
+        pix.stroke_path(&p, &paint, &Stroke { width: 1.5 * s, ..Default::default() }, Transform::identity(), None);
     }
 }
 
@@ -440,6 +589,15 @@ pub fn ellipsize(font: &Font, text: &str, size: f32, max_w: f32) -> String {
 }
 
 pub fn draw_text(pix: &mut Pixmap, font: &Font, text: &str, size: f32, x: f32, baseline: f32, color: [u8; 3], alpha: f32, clip: Option<&Mask>) {
+    // Texte blanc sur verre clair : petite ombre pour rester lisible.
+    if color == WHITE && dark() {
+        let o = (size / 14.0).max(1.0);
+        draw_text_raw(pix, font, text, size, x, baseline + o, [10, 6, 30], alpha * 0.38, clip);
+    }
+    draw_text_raw(pix, font, text, size, x, baseline, color, alpha, clip);
+}
+
+fn draw_text_raw(pix: &mut Pixmap, font: &Font, text: &str, size: f32, x: f32, baseline: f32, color: [u8; 3], alpha: f32, clip: Option<&Mask>) {
     let (w, h) = (pix.width() as i32, pix.height() as i32);
     let mut pen = x;
     let mut prev: Option<char> = None;
@@ -473,31 +631,15 @@ pub fn draw_text(pix: &mut Pixmap, font: &Font, text: &str, size: f32, x: f32, b
     }
 }
 
-fn icon_phone(pix: &mut Pixmap, cx: f32, cy: f32, s: f32, a: f32, clip: &Mask) {
-    let (w, h) = (12.0 * s, 19.0 * s);
-    if let Some(p) = rrect(cx - w / 2.0, cy - h / 2.0, w, h, 2.6 * s) {
-        pix.stroke_path(&p, &ink(INK, a), &stroke(1.7 * s), Transform::identity(), Some(clip));
-    }
-    let mut pb = PathBuilder::new();
-    pb.move_to(cx, cy - 4.5 * s);
-    pb.line_to(cx, cy + 2.0 * s);
-    pb.move_to(cx - 2.8 * s, cy - 0.6 * s);
-    pb.line_to(cx, cy + 2.2 * s);
-    pb.line_to(cx + 2.8 * s, cy - 0.6 * s);
-    if let Some(p) = pb.finish() {
-        pix.stroke_path(&p, &ink(INK, a), &stroke(1.7 * s), Transform::identity(), Some(clip));
-    }
-}
-
 fn icon_laptop(pix: &mut Pixmap, cx: f32, cy: f32, s: f32, a: f32, clip: &Mask) {
     if let Some(p) = rrect(cx - 9.0 * s, cy - 7.0 * s, 18.0 * s, 12.0 * s, 1.8 * s) {
-        pix.stroke_path(&p, &ink(INK, a), &stroke(1.7 * s), Transform::identity(), Some(clip));
+        pix.stroke_path(&p, &ink(fg(), a), &stroke(1.7 * s), Transform::identity(), Some(clip));
     }
     let mut pb = PathBuilder::new();
     pb.move_to(cx - 12.0 * s, cy + 8.0 * s);
     pb.line_to(cx + 12.0 * s, cy + 8.0 * s);
     if let Some(p) = pb.finish() {
-        pix.stroke_path(&p, &ink(INK, a), &stroke(1.7 * s), Transform::identity(), Some(clip));
+        pix.stroke_path(&p, &ink(fg(), a), &stroke(1.7 * s), Transform::identity(), Some(clip));
     }
 }
 
@@ -505,27 +647,86 @@ fn icon_device(pix: &mut Pixmap, cx: f32, cy: f32, s: f32, a: f32, phone: bool, 
     if phone {
         let (w, h) = (12.0 * s, 19.0 * s);
         if let Some(p) = rrect(cx - w / 2.0, cy - h / 2.0, w, h, 2.6 * s) {
-            pix.stroke_path(&p, &ink(INK, a), &stroke(1.7 * s), Transform::identity(), Some(clip));
+            pix.stroke_path(&p, &ink(fg(), a), &stroke(1.7 * s), Transform::identity(), Some(clip));
         }
         if let Some(p) = rrect(cx - 2.0 * s, cy + h / 2.0 - 3.6 * s, 4.0 * s, 1.4 * s, 0.7 * s) {
-            pix.fill_path(&p, &ink(INK, a), FillRule::Winding, Transform::identity(), Some(clip));
+            pix.fill_path(&p, &ink(fg(), a), FillRule::Winding, Transform::identity(), Some(clip));
         }
     } else {
         icon_laptop(pix, cx, cy, s, a, clip);
     }
 }
 
-/// Bulle de verre ronde (ou pilule) : remplissage blanc + liseré dégradé.
+/// Petite lentille de verre (bulle d'appareil, bouton) : voile léger, reflet
+/// en haut et liseré spéculaire. `fill` règle l'opacité du voile.
 fn glass_bubble(pix: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, fill: f32, a: f32, clip: &Mask) {
     if let Some(p) = rrect(x, y, w, h, r) {
-        pix.fill_path(&p, &ink([255, 255, 255], fill * a), FillRule::Winding, Transform::identity(), Some(clip));
+        let veil = if dark() { fill * 0.25 } else { fill * 0.7 };
+        pix.fill_path(&p, &ink(WHITE, veil * a), FillRule::Winding, Transform::identity(), Some(clip));
+        let mut hl = Paint::default();
+        hl.anti_alias = true;
+        if let Some(sh) = white_gradient(y, y + h * 0.56, 0.22 * a, 0.0) {
+            hl.shader = sh;
+        }
+        pix.fill_path(&p, &hl, FillRule::Winding, Transform::identity(), Some(clip));
         let mut rim = Paint::default();
         rim.anti_alias = true;
-        if let Some(sh) = white_gradient(y, y + h, 1.0 * a, 0.3 * a) {
+        if let Some(sh) = rim_shader(x, y, w, h, a) {
             rim.shader = sh;
         }
         pix.stroke_path(&p, &rim, &stroke(1.4), Transform::identity(), Some(clip));
     }
+}
+
+fn icon_tray(pix: &mut Pixmap, cx: f32, cy: f32, s: f32, a: f32, clip: &Mask) {
+    let mut pb = PathBuilder::new();
+    pb.move_to(cx - 10.0 * s, cy - 1.0 * s);
+    pb.line_to(cx - 10.0 * s, cy + 7.0 * s);
+    pb.line_to(cx + 10.0 * s, cy + 7.0 * s);
+    pb.line_to(cx + 10.0 * s, cy - 1.0 * s);
+    pb.move_to(cx - 10.0 * s, cy - 1.0 * s);
+    pb.line_to(cx - 4.0 * s, cy - 1.0 * s);
+    pb.line_to(cx - 2.5 * s, cy + 2.0 * s);
+    pb.line_to(cx + 2.5 * s, cy + 2.0 * s);
+    pb.line_to(cx + 4.0 * s, cy - 1.0 * s);
+    pb.line_to(cx + 10.0 * s, cy - 1.0 * s);
+    pb.move_to(cx - 10.0 * s, cy - 1.0 * s);
+    pb.line_to(cx - 7.0 * s, cy - 7.0 * s);
+    pb.line_to(cx + 7.0 * s, cy - 7.0 * s);
+    pb.line_to(cx + 10.0 * s, cy - 1.0 * s);
+    if let Some(p) = pb.finish() {
+        pix.stroke_path(&p, &ink(fg(), a), &stroke(1.7 * s), Transform::identity(), Some(clip));
+    }
+}
+
+fn ext_color(name: &str) -> [u8; 3] {
+    match name.rsplit('.').next().unwrap_or("").to_lowercase().as_str() {
+        "pdf" => [0xe5, 0x48, 0x4d],
+        "jpg" | "jpeg" | "png" | "gif" | "webp" | "heic" => [0x3e, 0x9b, 0xff],
+        "mp4" | "mov" | "mkv" | "avi" => [0x8e, 0x6b, 0xff],
+        "zip" | "rar" | "7z" => [0xf5, 0xa5, 0x24],
+        "doc" | "docx" | "txt" | "md" => [0x34, 0x78, 0xf6],
+        "xls" | "xlsx" | "csv" => [0x1f, 0xa4, 0x63],
+        "mp3" | "wav" | "flac" => [0xe5, 0x48, 0x9d],
+        "exe" | "msi" | "apk" => [0x22, 0xb5, 0x73],
+        _ => [0x8a, 0x87, 0x9a],
+    }
+}
+
+/// Vignette de fichier : carré blanc arrondi et pastille de l'extension.
+fn file_badge(pix: &mut Pixmap, fonts: &Fonts, cx: f32, cy: f32, d: f32, s: f32, name: &str, a: f32, clip: &Mask) {
+    if let Some(p) = rrect(cx - d / 2.0, cy - d / 2.0, d, d, d * 0.25) {
+        pix.fill_path(&p, &ink(WHITE, 0.96 * a), FillRule::Winding, Transform::identity(), Some(clip));
+    }
+    let ext: String = name.rsplit_once('.').map(|(_, e)| e).unwrap_or("").chars().take(4).collect::<String>().to_uppercase();
+    let ext = if ext.is_empty() { "?".to_string() } else { ext };
+    let size = 10.0 * s * d / (36.0 * s);
+    let tw = text_width(&fonts.bold, &ext, size);
+    let (pw, ph) = (tw + 10.0 * s * d / (36.0 * s), size + 5.0 * s);
+    if let Some(p) = rrect(cx - pw / 2.0, cy - ph / 2.0, pw, ph, 4.0 * s) {
+        pix.fill_path(&p, &ink(ext_color(name), a), FillRule::Winding, Transform::identity(), Some(clip));
+    }
+    draw_text_raw(pix, &fonts.bold, &ext, size, cx - tw / 2.0, cy + size * 0.36, WHITE, a, Some(clip));
 }
 
 fn icon_arrow_up(pix: &mut Pixmap, cx: f32, cy: f32, s: f32, a: f32, clip: &Mask) {
@@ -536,7 +737,7 @@ fn icon_arrow_up(pix: &mut Pixmap, cx: f32, cy: f32, s: f32, a: f32, clip: &Mask
     pb.line_to(cx, cy - 6.0 * s);
     pb.line_to(cx + 5.0 * s, cy - 1.0 * s);
     if let Some(p) = pb.finish() {
-        pix.stroke_path(&p, &ink(INK, a), &stroke(2.0 * s), Transform::identity(), Some(clip));
+        pix.stroke_path(&p, &ink(fg(), a), &stroke(2.0 * s), Transform::identity(), Some(clip));
     }
 }
 
@@ -553,28 +754,23 @@ fn icon_check(pix: &mut Pixmap, cx: f32, cy: f32, s: f32, a: f32, ok: bool, clip
         pb.line_to(cx - 5.0 * s, cy + 5.0 * s);
     }
     if let Some(p) = pb.finish() {
-        pix.stroke_path(&p, &ink(INK, a), &stroke(2.4 * s), Transform::identity(), Some(clip));
+        pix.stroke_path(&p, &ink(fg(), a), &stroke(2.4 * s), Transform::identity(), Some(clip));
     }
 }
 
-fn icon_file(pix: &mut Pixmap, x: f32, y: f32, s: f32, a: f32, clip: &Mask) {
-    let (w, h, f) = (22.0 * s, 28.0 * s, 7.0 * s);
-    let mut pb = PathBuilder::new();
-    pb.move_to(x, y);
-    pb.line_to(x + w - f, y);
-    pb.line_to(x + w, y + f);
-    pb.line_to(x + w, y + h);
-    pb.line_to(x, y + h);
-    pb.close();
-    if let Some(p) = pb.finish() {
-        let mut paint = ink([255, 255, 255], a * 0.95);
-        pix.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), Some(clip));
-        paint = ink(INK, a * 0.18);
-        pix.stroke_path(&p, &paint, &stroke(1.0 * s), Transform::identity(), Some(clip));
+fn text_soft(pix: &mut Pixmap, font: &Font, text: &str, size: f32, x: f32, baseline: f32, a: f32, clip: &Mask) {
+    let (c, k) = soft();
+    draw_text(pix, font, text, size, x, baseline, c, a * k, Some(clip));
+}
+
+/// Bouton plein (Accepter) : blanc sur fond sombre, encre sur fond clair.
+fn solid_button(pix: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, hot: bool, a: f32, clip: &Mask) -> [u8; 3] {
+    if let Some(p) = rrect(x, y, w, h, h / 2.0) {
+        let (c, t) = if dark() { (WHITE, INK) } else { (INK, WHITE) };
+        pix.fill_path(&p, &ink(c, a * if hot { 1.0 } else { 0.92 }), FillRule::Winding, Transform::identity(), Some(clip));
+        return t;
     }
-    if let Some(p) = rrect(x + 4.0 * s, y + 15.0 * s, 14.0 * s, 6.0 * s, 1.5 * s) {
-        pix.fill_path(&p, &ink([0xe5, 0x48, 0x4d], a), FillRule::Winding, Transform::identity(), Some(clip));
-    }
+    fg()
 }
 
 fn draw_content(pix: &mut Pixmap, g: &Pill, f: &Frame, fonts: &Fonts, clip: &Mask) {
@@ -583,148 +779,189 @@ fn draw_content(pix: &mut Pixmap, g: &Pill, f: &Frame, fonts: &Fonts, clip: &Mas
     // Légère montée pendant l'apparition, comme le fondu des maquettes.
     let lift = (1.0 - a) * 4.0 * s;
     let cy = g.y + g.h / 2.0 + lift;
+    // Décalage si la pilule n'est pas centrée sur f.cx.
+    let ox = g.x + g.w / 2.0 - f.cx * s;
     match f.content {
         Content::None => {}
         Content::Peek { label } => {
             let size = 14.0 * s;
             let tw = text_width(&fonts.semi, label, size);
-            let total = 16.0 * s + 8.0 * s + tw;
+            let total = 16.0 * s + 10.0 * s + tw;
             let x = g.x + (g.w - total) / 2.0;
             icon_arrow_up(pix, x + 8.0 * s, cy, s, a, clip);
-            draw_text(pix, &fonts.semi, label, size, x + 24.0 * s, cy + 5.0 * s, INK, a, Some(clip));
-        }
-        Content::Near { title, sub, ok } => {
-            let pad = 12.0 * s;
-            // Creux intérieur (la "zone de dépôt").
-            if let Some(p) = rrect(g.x + pad, g.y + pad, g.w - 2.0 * pad, g.h - 2.0 * pad, (g.r - pad).max(6.0 * s)) {
-                pix.fill_path(&p, &ink([255, 255, 255], 0.22 * a), FillRule::Winding, Transform::identity(), Some(clip));
-                let mut top = Paint::default();
-                top.anti_alias = true;
-                if let Some(sh) = LinearGradient::new(
-                    Point::from_xy(0.0, g.y + pad),
-                    Point::from_xy(0.0, g.y + pad + 14.0 * s),
-                    vec![
-                        GradientStop::new(0.0, Color::from_rgba(0.08, 0.06, 0.2, 0.13 * a).unwrap()),
-                        GradientStop::new(1.0, Color::from_rgba(0.08, 0.06, 0.2, 0.0).unwrap()),
-                    ],
-                    SpreadMode::Pad,
-                    Transform::identity(),
-                ) {
-                    top.shader = sh;
-                }
-                pix.fill_path(&p, &top, FillRule::Winding, Transform::identity(), Some(clip));
-                let mut rim = Paint::default();
-                rim.anti_alias = true;
-                if let Some(sh) = white_gradient(g.y + pad, g.y + g.h - pad, 0.15 * a, 0.85 * a) {
-                    rim.shader = sh;
-                }
-                pix.stroke_path(&p, &rim, &stroke(1.2 * s), Transform::identity(), Some(clip));
-            }
-            // Bouton rond en verre avec le téléphone.
-            let d = 64.0 * s;
-            let bx = g.x + pad + 22.0 * s;
-            let by = cy - d / 2.0;
-            if let Some(p) = rrect(bx, by, d, d, d / 2.0) {
-                pix.fill_path(&p, &ink([255, 255, 255], 0.5 * a), FillRule::Winding, Transform::identity(), Some(clip));
-                let mut rim = Paint::default();
-                rim.anti_alias = true;
-                if let Some(sh) = white_gradient(by, by + d, 1.0 * a, 0.3 * a) {
-                    rim.shader = sh;
-                }
-                pix.stroke_path(&p, &rim, &stroke(1.4 * s), Transform::identity(), Some(clip));
-            }
-            if *ok {
-                icon_phone(pix, bx + d / 2.0, cy, s * 1.2, a, clip);
-            } else {
-                icon_check(pix, bx + d / 2.0, cy, s, a, false, clip);
-            }
-            let tx = bx + d + 18.0 * s;
-            let max_w = g.x + g.w - pad - 18.0 * s - tx;
-            let t = ellipsize(&fonts.bold, title, 20.0 * s, max_w);
-            let st = ellipsize(&fonts.regular, sub, 13.0 * s, max_w);
-            draw_text(pix, &fonts.bold, &t, 20.0 * s, tx, cy - 2.0 * s, INK, a, Some(clip));
-            draw_text(pix, &fonts.regular, &st, 13.0 * s, tx, cy + 18.0 * s, INK_SOFT, a, Some(clip));
+            draw_text(pix, &fonts.semi, label, size, x + 26.0 * s, cy + 5.0 * s, fg(), a, Some(clip));
         }
         Content::Pick { title, chips, hover } => {
-            let ox = g.x + g.w / 2.0 - f.cx * s; // décalage si la pilule n'est pas centrée
             let size = 15.0 * s;
             let t = ellipsize(&fonts.bold, title, size, g.w - 40.0 * s);
             let tw = text_width(&fonts.bold, &t, size);
-            draw_text(pix, &fonts.bold, &t, size, g.x + (g.w - tw) / 2.0, g.y + 34.0 * s + lift, INK, a, Some(clip));
+            draw_text(pix, &fonts.bold, &t, size, g.x + (g.w - tw) / 2.0, g.y + 34.0 * s + lift, fg(), a, Some(clip));
             for (i, (c, (lx, ly))) in chips.iter().zip(chip_centers(chips.len(), f.cx, f.top)).enumerate() {
                 let hot = *hover == Some(i);
-                let d = CHIP_D * s * if hot { 1.14 } else { 1.0 };
+                let d = CHIP_D * s * if hot { 1.08 } else { 1.0 };
                 let (bx, by) = (lx * s + ox, ly * s + lift);
-                glass_bubble(pix, bx - d / 2.0, by - d / 2.0, d, d, d / 2.0, if hot { 0.92 } else { 0.5 }, a, clip);
-                icon_device(pix, bx, by, s * if hot { 1.3 } else { 1.15 }, a, c.phone, clip);
-                if !c.lan {
-                    // Petit point : joint par Bluetooth.
-                    if let Some(p) = rrect(bx + d * 0.30, by - d * 0.42, 9.0 * s, 9.0 * s, 4.5 * s) {
+                glass_bubble(pix, bx - d / 2.0, by - d / 2.0, d, d, d / 2.0, if hot { 0.9 } else { 0.45 }, a, clip);
+                if hot {
+                    // Anneau de sélection, comme sur la maquette.
+                    if let Some(p) = rrect(bx - d / 2.0 - 4.0 * s, by - d / 2.0 - 4.0 * s, d + 8.0 * s, d + 8.0 * s, d / 2.0 + 4.0 * s) {
+                        pix.stroke_path(&p, &ink(fg(), a), &stroke(2.6 * s), Transform::identity(), Some(clip));
+                    }
+                }
+                if c.shelf {
+                    icon_tray(pix, bx, by, s * 1.1, a, clip);
+                } else {
+                    icon_device(pix, bx, by, s * 1.15, a, c.phone, clip);
+                }
+                if !c.lan && !c.shelf {
+                    // Petit point bleu : joint par Bluetooth.
+                    let r = 5.5 * s;
+                    let (dx, dy) = (bx + d * 0.33, by - d * 0.33);
+                    if let Some(p) = rrect(dx - r, dy - r, 2.0 * r, 2.0 * r, r) {
+                        pix.fill_path(&p, &ink(WHITE, a), FillRule::Winding, Transform::identity(), Some(clip));
+                    }
+                    let r = 3.8 * s;
+                    if let Some(p) = rrect(dx - r, dy - r, 2.0 * r, 2.0 * r, r) {
                         pix.fill_path(&p, &ink([0x3b, 0x6c, 0xf6], a), FillRule::Winding, Transform::identity(), Some(clip));
                     }
                 }
-                let ns = 12.5 * s;
-                let n = ellipsize(if hot { &fonts.semi } else { &fonts.regular }, &c.name, ns, 98.0 * s);
-                let nw = text_width(&fonts.regular, &n, ns);
-                draw_text(pix, if hot { &fonts.semi } else { &fonts.regular }, &n, ns, bx - nw / 2.0, by + CHIP_D * s / 2.0 + 19.0 * s, if hot { INK } else { INK_SOFT }, a, Some(clip));
+                let ns = 12.0 * s;
+                let font = if hot { &fonts.bold } else { &fonts.semi };
+                let n = ellipsize(font, &c.name, ns, 98.0 * s);
+                let nw = text_width(font, &n, ns);
+                draw_text(pix, font, &n, ns, bx - nw / 2.0, by + CHIP_D * s / 2.0 + 20.0 * s, fg(), a, Some(clip));
             }
         }
         Content::Ask { from, phone, summary, hover } => {
-            let pad = 16.0 * s;
-            let d = 50.0 * s;
-            glass_bubble(pix, g.x + pad, cy - d / 2.0, d, d, d / 2.0, 0.55, a, clip);
+            let pad = 13.0 * s;
+            let d = 58.0 * s;
+            glass_bubble(pix, g.x + pad, cy - d / 2.0, d, d, d / 2.0, 0.45, a, clip);
             icon_device(pix, g.x + pad + d / 2.0, cy, s * 1.15, a, *phone, clip);
-            let gx = g.x + g.w / 2.0 - f.cx * s;
             let b = ask_buttons(f.cx, f.top, g.w / s, g.h / s);
             let tx = g.x + pad + d + 14.0 * s;
-            let max_w = b[0].0 * s + gx - 12.0 * s - tx;
+            let max_w = b[0].0 * s + ox - 12.0 * s - tx;
             let t = ellipsize(&fonts.bold, &format!("{from} veut vous envoyer"), 15.0 * s, max_w);
-            let st = ellipsize(&fonts.regular, summary, 13.0 * s, max_w);
-            draw_text(pix, &fonts.bold, &t, 15.0 * s, tx, cy - 3.0 * s, INK, a, Some(clip));
-            draw_text(pix, &fonts.regular, &st, 13.0 * s, tx, cy + 15.0 * s, INK_SOFT, a, Some(clip));
+            let st = ellipsize(&fonts.semi, summary, 13.0 * s, max_w);
+            draw_text(pix, &fonts.bold, &t, 15.0 * s, tx, cy - 3.0 * s, fg(), a, Some(clip));
+            draw_text(pix, &fonts.semi, &st, 13.0 * s, tx, cy + 15.0 * s, fg(), a, Some(clip));
             for (k, (bx, by, bw, bh)) in b.iter().enumerate() {
-                let (x, y, w, h) = (bx * s + gx, by * s + lift, bw * s, bh * s);
+                let (x, y, w, h) = (bx * s + ox, by * s + lift, bw * s, bh * s);
                 let hot = *hover == k as u8 + 1;
                 let label = if k == 0 { "Refuser" } else { "Accepter" };
-                if k == 1 {
-                    if let Some(p) = rrect(x, y, w, h, h / 2.0) {
-                        pix.fill_path(&p, &ink(INK, a * if hot { 1.0 } else { 0.88 }), FillRule::Winding, Transform::identity(), Some(clip));
-                    }
+                let tc = if k == 1 {
+                    solid_button(pix, x, y, w, h, hot, a, clip)
                 } else {
-                    glass_bubble(pix, x, y, w, h, h / 2.0, if hot { 0.85 } else { 0.5 }, a, clip);
-                }
+                    if let Some(p) = rrect(x, y, w, h, h / 2.0) {
+                        let fill = if dark() { ink([12, 5, 38], (if hot { 0.4 } else { 0.28 }) * a) } else { ink(WHITE, (if hot { 0.85 } else { 0.55 }) * a) };
+                        pix.fill_path(&p, &fill, FillRule::Winding, Transform::identity(), Some(clip));
+                        let edge = if dark() { ink(WHITE, 0.65 * a) } else { ink(INK, 0.22 * a) };
+                        pix.stroke_path(&p, &edge, &stroke(1.0 * s), Transform::identity(), Some(clip));
+                    }
+                    fg()
+                };
                 let ls = 14.0 * s;
-                let lw = text_width(&fonts.semi, label, ls);
-                draw_text(pix, &fonts.semi, label, ls, x + (w - lw) / 2.0, y + h / 2.0 + 5.0 * s, if k == 1 { [255, 255, 255] } else { INK }, a, Some(clip));
+                let font = if k == 1 { &fonts.bold } else { &fonts.semi };
+                let lw = text_width(font, label, ls);
+                draw_text(pix, font, label, ls, x + (w - lw) / 2.0, y + h / 2.0 + 5.0 * s, tc, a, Some(clip));
             }
         }
         Content::Sending { name, progress, right } => {
-            let pad = 24.0 * s;
-            icon_file(pix, g.x + pad, cy - 14.0 * s, s, a, clip);
-            let tx = g.x + pad + 34.0 * s;
-            let rw = text_width(&fonts.regular, right, 13.0 * s);
-            let max_w = g.x + g.w - pad - rw - 12.0 * s - tx;
-            let n = ellipsize(&fonts.semi, name, 14.0 * s, max_w);
-            draw_text(pix, &fonts.semi, &n, 14.0 * s, tx, cy - 4.0 * s, INK, a, Some(clip));
-            draw_text(pix, &fonts.regular, right, 13.0 * s, g.x + g.w - pad - rw, cy - 4.0 * s, INK_SOFT, a, Some(clip));
-            let bw = g.x + g.w - pad - tx;
+            let pad_l = 22.0 * s;
+            let pad_r = 26.0 * s;
+            let d = 36.0 * s;
+            file_badge(pix, fonts, g.x + pad_l + d / 2.0, cy, d, s, name, a, clip);
+            let tx = g.x + pad_l + d + 14.0 * s;
+            let rw = text_width(&fonts.semi, right, 13.0 * s);
+            let max_w = g.x + g.w - pad_r - rw - 12.0 * s - tx;
+            let n = ellipsize(&fonts.bold, name, 14.0 * s, max_w);
+            draw_text(pix, &fonts.bold, &n, 14.0 * s, tx, cy - 4.0 * s, fg(), a, Some(clip));
+            draw_text(pix, &fonts.semi, right, 13.0 * s, g.x + g.w - pad_r - rw, cy - 4.0 * s, fg(), a, Some(clip));
+            let bw = g.x + g.w - pad_r - tx;
             let by = cy + 6.0 * s;
             if let Some(p) = rrect(tx, by, bw, 6.0 * s, 3.0 * s) {
-                pix.fill_path(&p, &ink(INK, 0.11 * a), FillRule::Winding, Transform::identity(), Some(clip));
+                pix.fill_path(&p, &ink(fg(), 0.3 * a), FillRule::Winding, Transform::identity(), Some(clip));
             }
             let fw = (bw * progress.clamp(0.0, 1.0)).max(6.0 * s);
             if let Some(p) = rrect(tx, by, fw, 6.0 * s, 3.0 * s) {
-                pix.fill_path(&p, &ink(INK, a), FillRule::Winding, Transform::identity(), Some(clip));
+                pix.fill_path(&p, &ink(fg(), a), FillRule::Winding, Transform::identity(), Some(clip));
             }
         }
         Content::Done { ok, text } => {
             let size = 14.0 * s;
-            let t = ellipsize(&fonts.semi, text, size, g.w - 70.0 * s);
-            let tw = text_width(&fonts.semi, &t, size);
+            let t = ellipsize(&fonts.bold, text, size, g.w - 70.0 * s);
+            let tw = text_width(&fonts.bold, &t, size);
             let total = 18.0 * s + 10.0 * s + tw;
             let x = g.x + (g.w - total) / 2.0;
             icon_check(pix, x + 9.0 * s, cy, s, a, *ok, clip);
-            draw_text(pix, &fonts.semi, &t, size, x + 28.0 * s, cy + 5.0 * s, INK, a, Some(clip));
+            draw_text(pix, &fonts.bold, &t, size, x + 28.0 * s, cy + 5.0 * s, fg(), a, Some(clip));
+        }
+        Content::ShelfTab { count } => {
+            let size = 12.5 * s;
+            let label = if *count == 1 { "1 fichier".to_string() } else { format!("{count} fichiers") };
+            let tw = text_width(&fonts.semi, &label, size);
+            let total = 20.0 * s + 7.0 * s + tw;
+            let x = g.x + (g.w - total) / 2.0;
+            icon_tray(pix, x + 10.0 * s, cy, s * 0.8, a, clip);
+            draw_text(pix, &fonts.semi, &label, size, x + 27.0 * s, cy + 4.5 * s, fg(), a, Some(clip));
+        }
+        Content::Shelf { files, devices, hover } => {
+            let top = g.y / s; // repère logique de la pilule
+            let cxl = f.cx;
+            let tr = |r: Rect| (r.0 * s + ox, r.1 * s + lift - top * s + g.y, r.2 * s, r.3 * s);
+            // En-tête : icône, titre, nombre, bouton Vider.
+            let hx = g.x + 24.0 * s;
+            icon_tray(pix, hx + 10.0 * s, g.y + 30.0 * s + lift, s * 0.9, a, clip);
+            draw_text(pix, &fonts.bold, "Étagère", 15.0 * s, hx + 28.0 * s, g.y + 35.0 * s + lift, fg(), a, Some(clip));
+            let tw = text_width(&fonts.bold, "Étagère", 15.0 * s);
+            let n = if files.len() == 1 { "1 fichier".to_string() } else { format!("{} fichiers", files.len()) };
+            text_soft(pix, &fonts.semi, &n, 13.0 * s, hx + 36.0 * s + tw, g.y + 35.0 * s + lift, a, clip);
+            if !files.is_empty() {
+                let (x, y, w, h) = tr(shelf_clear_btn(cxl, top));
+                glass_bubble(pix, x, y, w, h, h / 2.0, if *hover == ShelfHit::Clear { 0.9 } else { 0.4 }, a, clip);
+                let lw = text_width(&fonts.semi, "Vider", 13.0 * s);
+                draw_text(pix, &fonts.semi, "Vider", 13.0 * s, x + (w - lw) / 2.0, y + h / 2.0 + 4.5 * s, fg(), a, Some(clip));
+            }
+            // Vignettes des fichiers (la dernière résume le reste).
+            let shown = files.len().min(SHELF_TILES);
+            for (i, name) in files.iter().take(shown).enumerate() {
+                let (x, y, w, h) = tr(shelf_tile(cxl, top, i));
+                if *hover == ShelfHit::Tile(i) {
+                    if let Some(p) = rrect(x, y, w, h, 14.0 * s) {
+                        pix.fill_path(&p, &ink(WHITE, if dark() { 0.14 } else { 0.4 } * a), FillRule::Winding, Transform::identity(), Some(clip));
+                    }
+                }
+                let more = files.len() > SHELF_TILES && i == SHELF_TILES - 1;
+                if more {
+                    let label = format!("+{}", files.len() - (SHELF_TILES - 1));
+                    let d = 40.0 * s;
+                    glass_bubble(pix, x + (w - d) / 2.0, y + 8.0 * s, d, d, 10.0 * s, 0.5, a, clip);
+                    let lw = text_width(&fonts.bold, &label, 14.0 * s);
+                    draw_text(pix, &fonts.bold, &label, 14.0 * s, x + (w - lw) / 2.0, y + 33.0 * s, fg(), a, Some(clip));
+                    let t = "Tout";
+                    let lw = text_width(&fonts.semi, t, 12.0 * s);
+                    draw_text(pix, &fonts.semi, t, 12.0 * s, x + (w - lw) / 2.0, y + 68.0 * s, fg(), a, Some(clip));
+                } else {
+                    file_badge(pix, fonts, x + w / 2.0, y + 28.0 * s, 40.0 * s, s, name, a, clip);
+                    let t = ellipsize(&fonts.semi, name, 12.0 * s, w - 6.0 * s);
+                    let lw = text_width(&fonts.semi, &t, 12.0 * s);
+                    draw_text(pix, &fonts.semi, &t, 12.0 * s, x + (w - lw) / 2.0, y + 68.0 * s, fg(), a, Some(clip));
+                }
+            }
+            // Appareils proches : un clic envoie toute l'étagère.
+            let ly = g.y + 170.0 * s + lift;
+            if devices.is_empty() {
+                let t = ellipsize(&fonts.semi, "Aucun appareil à proximité · faites glisser un fichier pour le reprendre", 13.0 * s, g.w - 48.0 * s);
+                text_soft(pix, &fonts.semi, &t, 13.0 * s, g.x + 24.0 * s, ly, a, clip);
+            } else {
+                text_soft(pix, &fonts.semi, "Envoyer à", 13.0 * s, g.x + 24.0 * s, ly, a, clip);
+                for (i, c) in devices.iter().take(SHELF_DEVICES).enumerate() {
+                    let (x, y, w, h) = tr(shelf_device(cxl, top, i));
+                    let hot = *hover == ShelfHit::Device(i);
+                    glass_bubble(pix, x, y, w, h, h / 2.0, if hot { 0.9 } else { 0.4 }, a, clip);
+                    icon_device(pix, x + 20.0 * s, y + h / 2.0, s * 0.85, a, c.phone, clip);
+                    let t = ellipsize(&fonts.semi, &c.name, 13.0 * s, w - 44.0 * s);
+                    draw_text(pix, &fonts.semi, &t, 13.0 * s, x + 36.0 * s, y + h / 2.0 + 4.5 * s, fg(), a, Some(clip));
+                }
+            }
         }
     }
 }

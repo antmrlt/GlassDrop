@@ -44,14 +44,17 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsBottomHeight
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
+import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Bluetooth
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.Inventory2
 import androidx.compose.material.icons.outlined.Layers
 import androidx.compose.material.icons.outlined.Laptop
 import androidx.compose.material.icons.outlined.PhoneAndroid
@@ -99,6 +102,7 @@ class MainActivity : ComponentActivity() {
         if (wanted.isNotEmpty()) permissions.launch(wanted.toTypedArray())
         ReceiverService.start(this)
         Engine.start(this)
+        Shelf.init(this)
         if (intent?.getBooleanExtra("demo", false) == true) Engine.demo(intent.getStringExtra("pc"))
         setContent { Home() }
     }
@@ -130,11 +134,23 @@ fun Home() {
     val target by Hub.sendTarget.collectAsState()
     val running = island !is Island.Stopped
     val name = remember { Hub.deviceName(ctx) }
+    val shelf by Shelf.items.collectAsState()
     var pickFor by remember { mutableStateOf<Device?>(null) }
+    // Sélection : vers l'appareil choisi, ou sur l'étagère si aucun.
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        val files = Engine.describe(uris.filter { it.scheme == "content" && it.authority != Shelf.authority(ctx) })
         val d = pickFor
-        if (d != null && uris.isNotEmpty()) Engine.send(d, Engine.describe(uris.filter { it.scheme == "content" }))
+        if (files.isNotEmpty()) { if (d != null) Engine.send(d, files) else Shelf.add(files) }
         pickFor = null
+    }
+    // Une fois l'étagère bien arrivée, on la vide.
+    var shelfSentTo by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(island) {
+        val d = island
+        if (shelfSentTo != null && d is Island.Done && !d.incoming) {
+            if (d.ok) Shelf.clear()
+            shelfSentTo = null
+        }
     }
     val nearby = devices.values.sortedWith(compareByDescending<Device> { it.lan != null }.thenByDescending { it.rssi }.thenBy { it.id })
 
@@ -162,15 +178,20 @@ fun Home() {
                 }
             }
             item {
-                Box(Modifier.fillMaxWidth().height(390.dp).glass(RoundedCornerShape(36.dp), fill = 0.3f)) {
+                Box(Modifier.fillMaxWidth().height(390.dp)) {
                     Radar(
                         me = name,
                         devices = if (running) nearby else emptyList(),
                         stateOf = { bubbleState(it, island, target) },
                         onTap = { d ->
                             if (target == null || island is Island.Ready || island is Island.Done) {
-                                pickFor = d
-                                picker.launch(arrayOf("*/*"))
+                                if (shelf.isNotEmpty()) {
+                                    shelfSentTo = d.id
+                                    Engine.send(d, Shelf.outgoing())
+                                } else {
+                                    pickFor = d
+                                    picker.launch(arrayOf("*/*"))
+                                }
                             }
                         },
                         modifier = Modifier.fillMaxSize().padding(10.dp),
@@ -183,6 +204,7 @@ fun Home() {
                         when {
                             !running -> "Vous êtes invisible. Touchez « Invisible » pour réapparaître."
                             nearby.isEmpty() -> "Recherche des appareils à proximité…"
+                            shelf.isNotEmpty() -> "Touchez un appareil pour lui envoyer l'étagère"
                             else -> "Touchez un appareil pour lui envoyer des fichiers"
                         },
                         color = InkSoft, fontSize = 13.sp,
@@ -198,6 +220,9 @@ fun Home() {
                 Banner(Icons.Outlined.Layers, "Demandes par-dessus vos apps", "Voyez et acceptez un envoi sans ouvrir GlassDrop.", "Activer") {
                     ctx.startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${ctx.packageName}")))
                 }
+            }
+            item {
+                ShelfSection(shelf, onAdd = { pickFor = null; picker.launch(arrayOf("*/*")) })
             }
             item {
                 Row(verticalAlignment = Alignment.Bottom, modifier = Modifier.padding(top = 6.dp)) {
@@ -225,7 +250,7 @@ private fun Banner(icon: ImageVector, title: String, text: String, action: Strin
         Modifier.fillMaxWidth().glass(RoundedCornerShape(24.dp), fill = 0.45f).clickable(onClick = onClick).padding(14.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Box(Modifier.size(42.dp).glass(CircleShape, fill = 0.6f, elevation = 4.dp), contentAlignment = Alignment.Center) {
+        Box(Modifier.size(42.dp).bubble(CircleShape), contentAlignment = Alignment.Center) {
             Icon(icon, null, tint = Ink, modifier = Modifier.size(22.dp))
         }
         Spacer(Modifier.width(12.dp))
@@ -265,7 +290,7 @@ fun IslandPill(island: Island, pulse: Int) {
                 val k = 1f + 0.3f * t
                 val sw = size.width * k; val sh = size.height * k
                 drawRoundRect(
-                    Color.White.copy(alpha = 0.9f * (1f - t)), Offset((size.width - sw) / 2, (size.height - sh) / 2), Size(sw, sh),
+                    Accent.copy(alpha = 0.8f * (1f - t)), Offset((size.width - sw) / 2, (size.height - sh) / 2), Size(sw, sh),
                     CornerRadius(sh / 2), style = Stroke(2.dp.toPx()),
                 )
             }
@@ -281,14 +306,14 @@ fun IslandPill(island: Island, pulse: Int) {
 }
 
 @Composable
-fun IslandContent(s: Island, onOpen: ((Uri) -> Unit)? = null) {
+fun IslandContent(s: Island, card: Color = Surface, onOpen: ((Uri) -> Unit)? = null) {
     when (s) {
         Island.Stopped -> StatusLine(Color(0xFF9A97A8), "Invisible")
         Island.Ready -> StatusLine(Color(0xFF22B573), "Prêt")
         is Island.Waiting -> StatusLine(Accent, "En attente de ${s.to}…")
         is Island.Receiving -> Progress(s.name, s.received, s.size, s.index, s.total, "De ${s.from}")
         is Island.Sending -> Progress(s.name, s.sent, s.size, s.index, s.total, "Vers ${s.to}")
-        is Island.Asking -> AskContent(s)
+        is Island.Asking -> AskContent(s, card)
         is Island.Done -> Row(Modifier.width(280.dp), verticalAlignment = Alignment.CenterVertically) {
             Icon(if (s.ok) Icons.Outlined.Check else Icons.Outlined.Close, null, tint = Ink, modifier = Modifier.size(20.dp))
             Spacer(Modifier.width(8.dp))
@@ -316,10 +341,10 @@ private fun StatusLine(dot: Color, text: String) {
 }
 
 @Composable
-fun AskContent(s: Island.Asking) {
+fun AskContent(s: Island.Asking, card: Color = Surface) {
     Column(Modifier.width(318.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Box(Modifier.size(40.dp).glass(CircleShape, fill = 0.6f, elevation = 4.dp), contentAlignment = Alignment.Center) {
+            Box(Modifier.size(40.dp).bubble(CircleShape), contentAlignment = Alignment.Center) {
                 Icon(if (s.phone) Icons.Outlined.PhoneAndroid else Icons.Outlined.Laptop, null, tint = Ink, modifier = Modifier.size(22.dp))
             }
             Spacer(Modifier.width(12.dp))
@@ -331,7 +356,8 @@ fun AskContent(s: Island.Asking) {
         Spacer(Modifier.height(12.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             Box(
-                Modifier.weight(1f).height(40.dp).glass(RoundedCornerShape(50), fill = 0.55f, elevation = 4.dp).clickable { Engine.decide(false) },
+                Modifier.weight(1f).height(40.dp).clip(RoundedCornerShape(50))
+                    .background(if (card == Color.White) Surface else Color.White).clickable { Engine.decide(false) },
                 contentAlignment = Alignment.Center,
             ) { Text("Refuser", color = Ink, fontWeight = FontWeight.SemiBold, fontSize = 14.sp) }
             Box(
@@ -362,14 +388,68 @@ private fun Progress(name: String, done: Long, size: Long, index: Int, total: In
     }
 }
 
+// ------------------------------------------------------------------ étagère
+
+@Composable
+private fun ShelfSection(items: List<ShelfItem>, onAdd: () -> Unit) {
+    val ctx = LocalContext.current
+    Column(Modifier.fillMaxWidth().glass(RoundedCornerShape(24.dp)).padding(vertical = 16.dp)) {
+        Row(Modifier.padding(horizontal = 18.dp), verticalAlignment = Alignment.CenterVertically) {
+            Icon(Icons.Outlined.Inventory2, null, tint = Ink, modifier = Modifier.size(20.dp))
+            Spacer(Modifier.width(8.dp))
+            Text("Étagère", color = Ink, fontWeight = FontWeight.Bold, fontSize = 17.sp)
+            if (items.isNotEmpty()) {
+                Spacer(Modifier.width(6.dp))
+                Text("${items.size}", color = InkSoft, fontSize = 15.sp)
+            }
+            Spacer(Modifier.weight(1f))
+            if (items.isNotEmpty()) {
+                Text("Vider", color = InkSoft, fontWeight = FontWeight.SemiBold, fontSize = 14.sp,
+                    modifier = Modifier.clip(RoundedCornerShape(50)).clickable { Shelf.clear() }.padding(horizontal = 10.dp, vertical = 6.dp))
+            }
+            Row(
+                Modifier.clip(RoundedCornerShape(50)).background(Color.White).clickable(onClick = onAdd).padding(horizontal = 12.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(Icons.Outlined.Add, null, tint = Ink, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("Ajouter", color = Ink, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+            }
+        }
+        if (items.isEmpty()) {
+            Text(
+                "Gardez des fichiers ici, même sans appareil à proximité, puis touchez un appareil pour tout envoyer.",
+                color = InkSoft, fontSize = 13.sp, lineHeight = 18.sp, modifier = Modifier.padding(start = 18.dp, end = 18.dp, top = 8.dp),
+            )
+        } else {
+            Spacer(Modifier.height(12.dp))
+            LazyRow(contentPadding = PaddingValues(horizontal = 14.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                items(items, key = { it.file.path }) { f ->
+                    Column(Modifier.width(76.dp).clickable { Shelf.share(ctx, f) }, horizontalAlignment = Alignment.CenterHorizontally) {
+                        Box {
+                            Box(Modifier.padding(6.dp)) { FileBadge(f.name, 56.dp) }
+                            Box(
+                                Modifier.align(Alignment.TopEnd).size(22.dp).bubble(CircleShape).clickable { Shelf.remove(f) },
+                                contentAlignment = Alignment.Center,
+                            ) { Icon(Icons.Outlined.Close, "Retirer", tint = InkSoft, modifier = Modifier.size(13.dp)) }
+                        }
+                        Text(f.name, color = Ink, fontSize = 12.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(Formatter.formatShortFileSize(ctx, f.size), color = InkSoft, fontSize = 11.sp)
+                    }
+                }
+            }
+        }
+    }
+}
+
 // ------------------------------------------------------------------ fichiers reçus
 
 @Composable
-private fun FileRow(f: ReceivedFile) {
+private fun FileRow(f: ReceivedFile) = Column {
     val ctx = LocalContext.current
+    Box(Modifier.fillMaxWidth().height(1.dp).background(Line))
     Row(
-        Modifier.fillMaxWidth().glass(RoundedCornerShape(22.dp), fill = 0.4f, elevation = 8.dp)
-            .clickable { openFile(ctx, f.uri, f.mime) }.padding(12.dp),
+        Modifier.fillMaxWidth().clickable { openFile(ctx, f.uri, f.mime) }.padding(top = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         FileThumb(f.name, if (f.mime?.startsWith("image/") == true || f.mime?.startsWith("video/") == true) f.uri else null)

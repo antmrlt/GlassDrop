@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Seul le dossier de l'étagère est exposé, et seulement aux apps à qui on le partage. -->
+<paths>
+    <files-path name="shelf" path="shelf/" />
+</paths>

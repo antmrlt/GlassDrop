@@ -112,7 +112,7 @@ fun DeviceBubble(d: Device, state: BubbleState, size: Dp = 64.dp, onClick: () ->
             }
             Box(
                 Modifier.size(size).graphicsLayer { scaleX = press; scaleY = press }
-                    .glass(CircleShape, fill = if (state.result == true) 0.85f else 0.55f, elevation = 10.dp),
+                    .bubble(CircleShape),
                 contentAlignment = Alignment.Center,
             ) {
                 val icon = when (state.result) {
@@ -130,17 +130,18 @@ fun DeviceBubble(d: Device, state: BubbleState, size: Dp = 64.dp, onClick: () ->
             }
         }
         Spacer(Modifier.height(4.dp))
-        Text(d.name, color = Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center)
+        Text(d.name, color = Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center, modifier = Modifier.background(Ground).padding(horizontal = 4.dp))
         Text(
             state.status ?: if (d.lan != null) "Même Wi-Fi" else "À proximité",
             color = if (state.result == false) Color(0xFFD63B3B) else InkSoft, fontSize = 11.sp, maxLines = 1,
+            modifier = Modifier.background(Ground).padding(horizontal = 4.dp),
         )
     }
 }
 
 /** Ondes qui partent du centre : "on cherche". */
 @Composable
-fun Ripples(modifier: Modifier = Modifier, color: Color = Color.White) {
+fun Ripples(modifier: Modifier = Modifier, color: Color = Line) {
     val t by rememberInfiniteTransition(label = "ondes").animateFloat(
         0f, 1f, infiniteRepeatable(tween(3200, easing = LinearEasing), RepeatMode.Restart), label = "onde",
     )
@@ -148,9 +149,9 @@ fun Ripples(modifier: Modifier = Modifier, color: Color = Color.White) {
         val maxR = size.minDimension / 2f
         for (i in 0 until 3) {
             val k = (t + i / 3f) % 1f
-            drawCircle(color.copy(alpha = 0.55f * (1f - k)), radius = maxR * (0.25f + 0.75f * k), style = Stroke(1.5.dp.toPx()))
+            drawCircle(color.copy(alpha = color.alpha * (1f - k)), radius = maxR * (0.25f + 0.75f * k), style = Stroke(1.5.dp.toPx()))
         }
-        for (r in listOf(0.42f, 0.72f, 1f)) drawCircle(color.copy(alpha = 0.35f), radius = maxR * r, style = Stroke(1.dp.toPx()))
+        for (r in listOf(0.42f, 0.72f, 1f)) drawCircle(color, radius = maxR * r, style = Stroke(1.dp.toPx()))
     }
 }
 
@@ -221,7 +222,7 @@ fun extColor(name: String): Color = when (name.substringAfterLast('.', "").lower
 fun FileBadge(name: String, size: Dp = 46.dp) {
     val ext = name.substringAfterLast('.', "").uppercase().take(4)
     Box(
-        Modifier.size(size).clip(RoundedCornerShape(size * 0.24f)).background(Color.White),
+        Modifier.size(size).bubble(RoundedCornerShape(size * 0.24f)),
         contentAlignment = Alignment.Center,
     ) {
         Box(Modifier.clip(RoundedCornerShape(4.dp)).background(extColor(name)).padding(horizontal = 4.dp, vertical = 2.dp)) {

@@ -25,6 +25,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
@@ -113,7 +114,7 @@ class Overlay(private val ctx: Context) {
                             s, contentKey = { it::class },
                             transitionSpec = { fadeIn(tween(200, 80)) togetherWith fadeOut(tween(90)) },
                             label = "popup",
-                        ) { st -> IslandContent(st) { uri -> openFile(ctx, uri, null) } }
+                        ) { st -> IslandContent(st, card = Color.White) { uri -> openFile(ctx, uri, null) } }
                     }
                 }
             }

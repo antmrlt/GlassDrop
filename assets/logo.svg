@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <title>GlassDrop</title>
+  <defs>
+    <linearGradient id="fond" x1="0" y1="0" x2="1024" y2="1024" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#5A8BFF"/>
+      <stop offset=".55" stop-color="#3B6CF6"/>
+      <stop offset="1" stop-color="#1FB8E6"/>
+    </linearGradient>
+    <linearGradient id="goutte" x1="0" y1="190" x2="0" y2="760" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset="1" stop-color="#E4EEFF"/>
+    </linearGradient>
+    <radialGradient id="reflet" cx="300" cy="180" r="620" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity=".28"/>
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="1024" height="1024" rx="230" fill="url(#fond)"/>
+  <rect width="1024" height="1024" rx="230" fill="url(#reflet)"/>
+  <!-- ondes : la goutte touche l'eau -->
+  <ellipse cx="512" cy="770" rx="318" ry="66" fill="none" stroke="#FFFFFF" stroke-opacity=".32" stroke-width="24"/>
+  <ellipse cx="512" cy="770" rx="200" ry="40" fill="none" stroke="#FFFFFF" stroke-opacity=".62" stroke-width="24"/>
+  <!-- goutte -->
+  <path d="M512 196C548 262 632 382 676 460A190 190 0 1 1 348 460C392 382 476 262 512 196Z" fill="url(#goutte)" stroke="url(#goutte)" stroke-width="28" stroke-linejoin="round"/>
+  <!-- flèche d'envoi, découpée dans la goutte -->
+  <path d="M512 660V486M438 556L512 482L586 556" fill="none" stroke="url(#fond)" stroke-width="48" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

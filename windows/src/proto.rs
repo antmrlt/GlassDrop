@@ -136,7 +136,7 @@ pub fn is_local_peer(ip: &IpAddr) -> bool {
     }
 }
 
-fn data_dir() -> PathBuf {
+pub fn data_dir() -> PathBuf {
     let base = std::env::var("APPDATA").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from("."));
     let d = base.join("GlassDrop");
     let _ = std::fs::create_dir_all(&d);

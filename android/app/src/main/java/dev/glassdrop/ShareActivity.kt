@@ -35,7 +35,9 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.Inventory2
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -73,6 +75,7 @@ class ShareActivity : ComponentActivity() {
         }
         ReceiverService.start(this)
         Engine.start(this)
+        Shelf.init(this)
         if (intent?.getBooleanExtra("demo", false) == true) Engine.demo(intent.getStringExtra("pc"))
         files = read(intent)
         if (files.isEmpty()) { finish(); return }
@@ -95,8 +98,9 @@ class ShareActivity : ComponentActivity() {
                 else @Suppress("DEPRECATION") i.getParcelableArrayListExtra(Intent.EXTRA_STREAM)) ?: emptyList()
             else -> emptyList()
         }
-        // Uniquement des content:// : un file:// pourrait désigner les fichiers privés de GlassDrop.
-        return Engine.describe(uris.filter { it.scheme == "content" }.take(MAX_FILES))
+        // Uniquement des content:// d'autres apps : un file:// ou notre propre
+        // fournisseur pourraient désigner les fichiers privés de GlassDrop.
+        return Engine.describe(uris.filter { it.scheme == "content" && it.authority != Shelf.authority(this) }.take(MAX_FILES))
     }
 }
 
@@ -108,6 +112,8 @@ private fun ShareSheet(files: List<Outgoing>, close: () -> Unit) {
     val devices by Engine.devices.collectAsState()
     var shown by remember { mutableStateOf(false) }
     var sentTo by remember { mutableStateOf<String?>(null) }
+    // null : pas encore ; -1 : copie en cours ; n : n fichiers gardés.
+    var kept by remember { mutableStateOf<Int?>(null) }
     val nearby = devices.values.sortedWith(compareByDescending<Device> { it.lan != null }.thenByDescending { it.rssi }.thenBy { it.id })
     LaunchedEffect(Unit) { shown = true }
 
@@ -122,6 +128,7 @@ private fun ShareSheet(files: List<Outgoing>, close: () -> Unit) {
         }
     }
     fun dismiss() { shown = false }
+    LaunchedEffect(kept) { if ((kept ?: -1) >= 0) { delay(1100); shown = false } }
     LaunchedEffect(shown) { if (!shown) { delay(300); close() } }
 
     Box(
@@ -139,7 +146,7 @@ private fun ShareSheet(files: List<Outgoing>, close: () -> Unit) {
                     .fillMaxWidth()
                     .padding(10.dp)
                     .navigationBarsPadding()
-                    .glass(RoundedCornerShape(34.dp), fill = 0.82f, elevation = 22.dp)
+                    .glass(RoundedCornerShape(34.dp), fill = 1f)
                     .clickable(remember { MutableInteractionSource() }, null) {}
                     .padding(top = 10.dp, bottom = 22.dp),
             ) {
@@ -170,11 +177,11 @@ private fun ShareSheet(files: List<Outgoing>, close: () -> Unit) {
                 Spacer(Modifier.height(10.dp))
                 if (nearby.isEmpty()) {
                     Row(Modifier.fillMaxWidth().height(118.dp).padding(horizontal = 20.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Ripples(Modifier.size(84.dp), color = Ink.copy(alpha = 0.5f))
+                        Ripples(Modifier.size(84.dp))
                         Spacer(Modifier.width(14.dp))
                         Column {
                             Text("Recherche…", color = Ink, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
-                            Text("Ouvrez GlassDrop sur l'autre appareil, Bluetooth allumé.", color = InkSoft, fontSize = 13.sp)
+                            Text("Ouvrez GlassDrop sur l'autre appareil, ou gardez les fichiers sur l'étagère.", color = InkSoft, fontSize = 13.sp)
                         }
                     }
                 } else {
@@ -186,6 +193,25 @@ private fun ShareSheet(files: List<Outgoing>, close: () -> Unit) {
                             }
                         }
                     }
+                }
+                Spacer(Modifier.height(16.dp))
+                Row(
+                    Modifier.padding(horizontal = 20.dp).fillMaxWidth().height(48.dp).clip(RoundedCornerShape(50)).background(Surface)
+                        .clickable(enabled = kept == null) { kept = -1; Shelf.add(files) { n -> kept = n } },
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center,
+                ) {
+                    Icon(if ((kept ?: -1) >= 0) Icons.Outlined.Check else Icons.Outlined.Inventory2, null, tint = Ink, modifier = Modifier.size(20.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        when (val k = kept) {
+                            null -> "Garder sur l'étagère"
+                            -1 -> "Copie…"
+                            0 -> "Impossible de garder ces fichiers"
+                            else -> if (k == 1) "Gardé sur l'étagère" else "$k fichiers gardés sur l'étagère"
+                        },
+                        color = Ink, fontWeight = FontWeight.SemiBold, fontSize = 15.sp,
+                    )
                 }
             }
         }
