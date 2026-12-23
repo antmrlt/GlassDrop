@@ -54,6 +54,8 @@ pub struct Engine {
     outgoing: Mutex<HashMap<String, Outgoing>>,
     incoming: Mutex<HashMap<String, Incoming>>,
     hotspot: Mutex<Option<wfd::Hotspot>>,
+    /// Réseau d'un téléphone rejoint pour recevoir ses fichiers (plan B).
+    peer_net: Mutex<Option<PeerNet>>,
     wake: Box<dyn Fn() + Send + Sync>,
     pub ble_ok: Mutex<Option<String>>,
     _ble: Mutex<Option<SendBle>>,
@@ -61,6 +63,14 @@ pub struct Engine {
     asking: AtomicBool,
     connections: AtomicUsize,
 }
+
+/// Connexion WLAN temporaire : la poignée reste valable d'un fil à l'autre.
+struct PeerNet(#[allow(dead_code)] wfd::Joined);
+unsafe impl Send for PeerNet {}
+
+/// Demande de relais : l'expéditeur n'a pas pu rejoindre notre réseau et
+/// propose le sien, pour une demande déjà acceptée.
+pub const RELAY_PREFIX: &str = "glassdrop-relay:";
 
 /// Les objets WinRT sont utilisables depuis n'importe quel fil (appartement MTA).
 struct SendBle(#[allow(dead_code)] ble::Ble);
@@ -92,6 +102,7 @@ impl Engine {
             outgoing: Mutex::new(HashMap::new()),
             incoming: Mutex::new(HashMap::new()),
             hotspot: Mutex::new(None),
+            peer_net: Mutex::new(None),
             wake: Box::new(wake),
             ble_ok: Mutex::new(None),
             _ble: Mutex::new(None),
@@ -162,6 +173,18 @@ impl Engine {
 
     fn handle_request(self: &Arc<Self>, req: Request, via_lan: bool) -> Reply {
         let refuse = Reply { token: req.token.clone(), ok: false, host: None, lan: vec![] };
+        if let Some(old) = req.text.as_deref().and_then(|t| t.strip_prefix(RELAY_PREFIX)) {
+            if via_lan {
+                return refuse;
+            }
+            let old = old.to_string();
+            return self.handle_relay(req, &old).unwrap_or_else(|e| {
+                journal(&format!("réception (réseau du téléphone) : {e}"));
+                self.incoming.lock().unwrap().remove(&old);
+                self.set(Status::Done { ok: false, text: e, folder: None });
+                refuse
+            });
+        }
         if req.validate().is_err() {
             return refuse;
         }
@@ -227,6 +250,54 @@ impl Engine {
                 refuse
             }
         }
+    }
+
+    /// Plan B de la réception : le téléphone n'a pas pu rejoindre notre réseau
+    /// Wi-Fi Direct. Il a créé le sien ; on le rejoint, et on lui donne notre
+    /// adresse sur ce réseau pour qu'il dépose les fichiers.
+    fn handle_relay(self: &Arc<Self>, req: Request, old: &str) -> Result<Reply, String> {
+        let ok_token = |t: &str| t.len() >= 16 && t.len() <= 64 && t.bytes().all(|c| c.is_ascii_hexdigit());
+        if !ok_token(&req.token) || !ok_token(old) {
+            return Err("demande invalide".into());
+        }
+        // Seulement pour une demande que l'utilisateur a déjà acceptée, pas encore commencée.
+        let known = self.incoming.lock().unwrap().get(old).map(|i| i.count == 0 && i.expires > Instant::now()).unwrap_or(false);
+        if !known {
+            return Err("demande inconnue".into());
+        }
+        let host = req.host.clone().ok_or("réseau du téléphone manquant")?;
+        host.validate_peer().map_err(|e| e.to_string())?;
+        self.hotspot.lock().unwrap().take();
+        self.set(Status::Waiting { to: format!("{} (Wi-Fi)", req.name.chars().filter(|c| !c.is_control()).take(40).collect::<String>()) });
+        let joined = wfd::join_peer(&host)?;
+        // Notre adresse sur le réseau du téléphone : celle qui sert à le joindre.
+        let phone: std::net::Ipv4Addr = host.ip.parse().map_err(|_| "adresse invalide".to_string())?;
+        let mut mine = None;
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_secs(8) {
+            if let Ok(u) = std::net::UdpSocket::bind("0.0.0.0:0") {
+                if u.connect((phone, host.port)).is_ok() {
+                    if let Ok(SocketAddr::V4(a)) = u.local_addr() {
+                        if a.ip().octets()[..3] == phone.octets()[..3] {
+                            mine = Some(a.ip().to_string());
+                            break;
+                        }
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        let mine = mine.ok_or("adresse sur le réseau du téléphone introuvable")?;
+        *self.peer_net.lock().unwrap() = Some(PeerNet(joined));
+        let me = self.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(300));
+            me.peer_net.lock().unwrap().take();
+        });
+        if let Some(name) = self.incoming.lock().unwrap().get(old).map(|i| i.files.first().map(|f| f.0.clone()).unwrap_or_default()) {
+            self.set(Status::Receiving { name, index: 0, total: req.files.len(), got: 0, size: 0 });
+        }
+        Ok(Reply { token: req.token, ok: true, host: None, lan: vec![mine] })
     }
 
     fn pull_all(self: Arc<Self>, req: Request, host: HostInfo) {
@@ -479,6 +550,7 @@ impl Engine {
                     let _ = std::fs::remove_file(&tmp);
                     self.incoming.lock().unwrap().remove(&token);
                     self.set(Status::Done { ok: false, text: "transfert interrompu".into(), folder: None });
+                    self.peer_net.lock().unwrap().take();
                     return Ok(());
                 }
                 let path = unique_path(&dir, &name);
@@ -504,6 +576,12 @@ impl Engine {
                     let text = if total > 1 { format!("{total} fichiers reçus de {from}") } else { format!("Reçu de {from}") };
                     self.set(Status::Done { ok: true, text, folder: Some(dir) });
                     self.hotspot.lock().unwrap().take();
+                    // Laisse partir la réponse « 200 OK » avant de quitter son réseau.
+                    let me = self.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(800));
+                        me.peer_net.lock().unwrap().take();
+                    });
                 }
                 Ok(())
             }

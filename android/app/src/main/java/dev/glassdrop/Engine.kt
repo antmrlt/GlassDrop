@@ -339,6 +339,7 @@ object Engine {
         Hub.sendTarget.value = target.id
         Thread {
             var joined: Joined? = null
+            var ownHotspot: Hotspot? = null
             try {
                 val req = Request(
                     randomHex(8), Identity.id(ctx), Hub.deviceName(ctx), "phone",
@@ -361,9 +362,25 @@ object Engine {
                             open = { Socket().apply { connect(InetSocketAddress(lanIp, h.port), 4000) } }
                         } else {
                             set(Island.Waiting("${target.name} · connexion Wi-Fi"))
-                            val j = Wifi.join(ctx, h).also { joined = it }
-                            waitPort(j, h.port)
-                            open = { j.connect(h.port) }
+                            val j = runCatching { Wifi.join(ctx, h, 25) }.getOrNull()
+                            if (j != null) {
+                                joined = j
+                                waitPort(j, h.port)
+                                open = { j.connect(h.port) }
+                            } else {
+                                // Certains téléphones (Huawei…) ne rejoignent pas le réseau
+                                // du PC : on crée le nôtre et le PC vient s'y connecter.
+                                val hs = Wifi.host(ctx).also { ownHotspot = it }
+                                val ip = Wifi.hotspotIp() ?: throw IllegalStateException("point d'accès sans adresse")
+                                val relay = Request(
+                                    randomHex(8), req.id, req.name, "phone", req.files,
+                                    text = "glassdrop-relay:${req.token}", host = hs.info.copy(ip = ip),
+                                )
+                                val r2 = b.sendRequest(target, relay, 90_000)
+                                if (!r2.ok) throw IllegalStateException("${target.name} n'a pas pu rejoindre ce téléphone")
+                                val pcIp = r2.lan.firstOrNull { isLocalPeer(it) } ?: throw IllegalStateException("adresse du PC inconnue")
+                                open = { Socket().apply { connect(InetSocketAddress(pcIp, PORT), 6000) } }
+                            }
                         }
                     } else open = { throw IllegalStateException() }
                 }
@@ -376,6 +393,7 @@ object Engine {
             } finally {
                 Thread.sleep(500)
                 joined?.close()
+                ownHotspot?.close()
             }
         }.start()
     }
