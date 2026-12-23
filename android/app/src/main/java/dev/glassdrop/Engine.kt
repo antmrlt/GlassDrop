@@ -127,6 +127,7 @@ object Engine {
     private fun human(n: Long): String = android.text.format.Formatter.formatShortFileSize(ctx, n)
 
     private fun done(ok: Boolean, name: String, msg: String, incoming: Boolean = false, uri: Uri? = null) {
+        if (!ok) android.util.Log.w("GlassDrop", "échec : $msg")
         val d = Island.Done(name, ok, msg, incoming, uri)
         set(d)
         Thread {
@@ -379,6 +380,15 @@ object Engine {
                                 val r2 = b.sendRequest(target, relay, 90_000)
                                 if (!r2.ok) throw IllegalStateException("${target.name} n'a pas pu rejoindre ce téléphone")
                                 val pcIp = r2.lan.firstOrNull { isLocalPeer(it) } ?: throw IllegalStateException("adresse du PC inconnue")
+                                // Le PC vient d'arriver sur notre réseau : on lui laisse le
+                                // temps d'être joignable (pare-feu, adresse).
+                                val deadline = System.currentTimeMillis() + 15_000
+                                var lastErr: Exception? = null
+                                while (System.currentTimeMillis() < deadline) {
+                                    try { Socket().use { it.connect(InetSocketAddress(pcIp, PORT), 2000) }; lastErr = null; break }
+                                    catch (e: Exception) { lastErr = e; Thread.sleep(500) }
+                                }
+                                if (lastErr != null) throw IllegalStateException("PC injoignable sur le réseau du téléphone (${lastErr.message})")
                                 open = { Socket().apply { connect(InetSocketAddress(pcIp, PORT), 6000) } }
                             }
                         }
