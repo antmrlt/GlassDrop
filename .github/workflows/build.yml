@@ -20,6 +20,8 @@ jobs:
     name: Windows (.exe)
     runs-on: windows-latest
     timeout-minutes: 30
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -33,15 +35,31 @@ jobs:
         run: |
           cargo test --release --bin glassdrop
           cargo build --release --locked --bin glassdrop
+      - name: Empreinte SHA-256
+        shell: bash
+        run: cp windows/target/release/glassdrop.exe . && sha256sum glassdrop.exe > glassdrop.exe.sha256
       - uses: actions/upload-artifact@v4
+        continue-on-error: true
         with:
           name: glassdrop-windows
-          path: windows/target/release/glassdrop.exe
+          path: glassdrop.exe
+          retention-days: 3
+      # Version (tag v*) : fichier joint directement à la release GitHub, sans
+      # passer par les artefacts Actions (leur quota de stockage est limité).
+      - name: Joindre à la version
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            glassdrop.exe
+            glassdrop.exe.sha256
 
   android:
     name: Android (.apk)
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -58,30 +76,21 @@ jobs:
           chmod +x gradlew
           ./gradlew assembleDebug --no-daemon
       - name: Renommer
-        run: cp android/app/build/outputs/apk/debug/app-debug.apk glassdrop.apk
+        run: |
+          cp android/app/build/outputs/apk/debug/app-debug.apk glassdrop.apk
+          sha256sum glassdrop.apk > glassdrop.apk.sha256
       - uses: actions/upload-artifact@v4
+        continue-on-error: true
         with:
           name: glassdrop-android
           path: glassdrop.apk
-
-  release:
-    name: Publier la version
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [windows, android]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          path: out
-      - name: Empreintes SHA-256
-        run: |
-          cp out/glassdrop-windows/glassdrop.exe out/glassdrop-android/glassdrop.apk .
-          sha256sum glassdrop.exe glassdrop.apk > SHA256SUMS.txt
-      - uses: softprops/action-gh-release@v2
+          retention-days: 3
+      # Version (tag v*) : fichier joint directement à la release GitHub, sans
+      # passer par les artefacts Actions (leur quota de stockage est limité).
+      - name: Joindre à la version
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
         with:
           files: |
-            glassdrop.exe
             glassdrop.apk
-            SHA256SUMS.txt
+            glassdrop.apk.sha256
