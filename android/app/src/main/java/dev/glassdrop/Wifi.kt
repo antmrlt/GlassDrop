@@ -13,6 +13,7 @@ import android.os.Handler
 import android.os.Looper
 import java.net.Inet4Address
 import java.net.InetSocketAddress
+import java.net.NetworkInterface
 import java.net.Socket
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -89,5 +90,22 @@ object Wifi {
             (c?.SSID?.trim('"') ?: "") to (c?.preSharedKey?.trim('"') ?: "")
         }
         return Hotspot(r, HostInfo(ssid, pass, "", PORT))
+    }
+
+    /**
+     * Adresse de ce téléphone sur son propre point d'accès (interface ap0,
+     * swlan0, wlan1… selon les marques), attendue quelques secondes.
+     */
+    fun hotspotIp(waitMs: Long = 4000): String? {
+        val end = System.currentTimeMillis() + waitMs
+        while (System.currentTimeMillis() < end) {
+            val ifs = runCatching { NetworkInterface.getNetworkInterfaces()?.toList() }.getOrNull().orEmpty()
+            val ip = ifs.filter { runCatching { it.isUp }.getOrDefault(false) && Regex("^(ap|swlan|softap|wlan[1-9])").containsMatchIn(it.name) }
+                .flatMap { it.inetAddresses.toList() }
+                .firstOrNull { it is Inet4Address && it.isSiteLocalAddress }
+            if (ip != null) return ip.hostAddress
+            Thread.sleep(250)
+        }
+        return null
     }
 }

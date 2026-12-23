@@ -90,11 +90,23 @@ impl Drop for Joined {
     }
 }
 
-/// Rejoint le réseau d'un autre appareil (utilisé seulement de PC à PC).
+/// Rejoint le réseau GlassDrop d'un autre PC.
 pub fn join(h: &HostInfo) -> Result<Joined, String> {
     // Jamais un autre réseau qu'un réseau GlassDrop (protège les profils Wi-Fi existants).
     h.validate().map_err(|e| e.to_string())?;
-    unsafe {
+    unsafe { join_inner(h, false) }
+}
+
+/// Rejoint le point d'accès créé par un téléphone (son SSID est choisi par
+/// Android). On refuse un nom déjà connu de Windows : le profil temporaire
+/// ne doit jamais remplacer un réseau enregistré.
+pub fn join_peer(h: &HostInfo) -> Result<Joined, String> {
+    h.validate_peer().map_err(|e| e.to_string())?;
+    unsafe { join_inner(h, true) }
+}
+
+unsafe fn join_inner(h: &HostInfo, check_known: bool) -> Result<Joined, String> {
+    {
         let mut ver = 0u32;
         let mut handle = HANDLE::default();
         if WlanOpenHandle(2, None, &mut ver, &mut handle) != 0 {
@@ -123,6 +135,17 @@ pub fn join(h: &HostInfo) -> Result<Joined, String> {
             WlanFreeMemory(data as *const _);
         }
 
+        if check_known {
+            let name = wide(&h.ssid);
+            let mut xml = windows::core::PWSTR::null();
+            if WlanGetProfile(handle, &iface, PCWSTR(name.as_ptr()), None, &mut xml, None, None) == 0 {
+                if !xml.is_null() {
+                    WlanFreeMemory(xml.0 as *const _);
+                }
+                WlanCloseHandle(handle, None);
+                return Err("ce réseau Wi-Fi est déjà enregistré sur le PC".into());
+            }
+        }
         let ssid = xml_escape(&h.ssid);
         let xml = format!(
             r#"<?xml version="1.0"?><WLANProfile xmlns="http://www.microsoft.com/networking/WLAN/profile/v1"><name>{ssid}</name><SSIDConfig><SSID><name>{ssid}</name></SSID></SSIDConfig><connectionType>ESS</connectionType><connectionMode>manual</connectionMode><MSM><security><authEncryption><authentication>WPA2PSK</authentication><encryption>AES</encryption><useOneX>false</useOneX></authEncryption><sharedKey><keyType>passPhrase</keyType><protected>false</protected><keyMaterial>{}</keyMaterial></sharedKey></security></MSM></WLANProfile>"#,

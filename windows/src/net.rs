@@ -48,15 +48,39 @@ pub fn spawn_discovery(ident: Arc<Identity>, devices: Devices) {
 }
 
 pub fn discover_once(wait: Duration) -> std::io::Result<Vec<Device>> {
-    let sock = UdpSocket::bind("0.0.0.0:0")?;
-    sock.set_broadcast(true)?;
-    sock.set_read_timeout(Some(Duration::from_millis(250)))?;
-    let _ = sock.send_to(b"GLASSDROP_DISCOVER", ("255.255.255.255", DISCOVERY_PORT));
+    // Une diffusion par carte réseau : sinon Windows l'envoie seulement sur
+    // l'interface "principale", souvent un VPN ou une carte virtuelle.
+    let mut socks: Vec<UdpSocket> = Vec::new();
+    for ip in crate::proto::local_ipv4s() {
+        if let Ok(s) = UdpSocket::bind((ip, 0)) {
+            let _ = s.set_broadcast(true);
+            let _ = s.set_nonblocking(true);
+            let o = ip.octets();
+            let _ = s.send_to(b"GLASSDROP_DISCOVER", ("255.255.255.255", DISCOVERY_PORT));
+            let _ = s.send_to(b"GLASSDROP_DISCOVER", (std::net::Ipv4Addr::new(o[0], o[1], o[2], 255), DISCOVERY_PORT));
+            socks.push(s);
+        }
+    }
+    if socks.is_empty() {
+        let s = UdpSocket::bind("0.0.0.0:0")?;
+        s.set_broadcast(true)?;
+        s.set_nonblocking(true)?;
+        let _ = s.send_to(b"GLASSDROP_DISCOVER", ("255.255.255.255", DISCOVERY_PORT));
+        socks.push(s);
+    }
     let start = Instant::now();
-    let mut out = Vec::new();
+    let mut out: Vec<Device> = Vec::new();
     let mut buf = [0u8; 512];
     while start.elapsed() < wait {
-        if let Ok((n, from)) = sock.recv_from(&mut buf) {
+        let got = socks.iter().find_map(|s| s.recv_from(&mut buf).ok());
+        let Some((n, from)) = got else {
+            std::thread::sleep(Duration::from_millis(30));
+            continue;
+        };
+        if out.iter().any(|d| d.lan.map(|a| a.ip()) == Some(from.ip())) {
+            continue;
+        }
+        {
             let msg = String::from_utf8_lossy(&buf[..n]).to_string();
             let p: Vec<&str> = msg.trim().split('|').collect();
             if p.len() >= 3 && p[0] == "GLASSDROP_HERE" && crate::proto::is_local_peer(&from.ip()) {
@@ -168,6 +192,21 @@ pub fn ask(addr: SocketAddr, req: &Request) -> Result<Reply, String> {
     serde_json::from_slice(&buf).map_err(|e| e.to_string())
 }
 
+/// Lit la réponse d'erreur que l'appareil a envoyée avant de couper.
+fn read_reason(stream: &TcpStream) -> Option<String> {
+    stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
+    let (code, h, mut r) = read_status_and_headers(stream).ok()?;
+    let len: usize = h.get("content-length").and_then(|l| l.parse().ok()).unwrap_or(0).min(512);
+    let mut body = vec![0u8; len];
+    let _ = r.read_exact(&mut body);
+    let text = String::from_utf8_lossy(&body).trim().to_string();
+    Some(match code {
+        403 => format!("transfert non autorisé par l'appareil ({text})"),
+        507 => "stockage de l'appareil plein".into(),
+        _ => format!("refusé par l'appareil ({code}) : {text}"),
+    })
+}
+
 /// Envoie un fichier (POST /upload) ; `progress(envoyés, total)`.
 pub fn push(addr: SocketAddr, token: &str, path: &Path, mut progress: impl FnMut(u64, u64)) -> Result<(), String> {
     let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "fichier".into());
@@ -191,7 +230,13 @@ pub fn push(addr: SocketAddr, token: &str, path: &Path, mut progress: impl FnMut
         if n == 0 {
             break;
         }
-        stream.write_all(&buf[..n]).map_err(|_| "connexion coupée pendant l'envoi".to_string())?;
+        if stream.write_all(&buf[..n]).is_err() {
+            // L'appareil a coupé avant la fin : il a souvent répondu pourquoi.
+            return Err(match read_reason(&stream) {
+                Some(why) => why,
+                None => format!("connexion coupée pendant l'envoi ({} / {} octets)", sent, size),
+            });
+        }
         sent += n as u64;
         progress(sent, size);
     }

@@ -176,8 +176,33 @@ object Engine {
         val host = req.host
         if (host != null) {
             // L'expéditeur (un PC) héberge : on vient chercher les fichiers.
-            Thread { pullAll(req, host) }.start()
-            return Reply(req.token, true, null, lanIps())
+            if (!host.ssid.startsWith("DIRECT-GD-")) { set(Island.Ready); return refuse }
+            if (viaLan || reachable(req.lan, host.port) != null) {
+                Thread { pullAll(req, host, null) }.start()
+                return Reply(req.token, true, null, lanIps())
+            }
+            val joined = runCatching { Wifi.join(ctx, host, 25) }.getOrNull()
+            if (joined != null) {
+                Thread { pullAll(req, host, joined) }.start()
+                return Reply(req.token, true, null, lanIps())
+            }
+            // Certains téléphones (Huawei…) n'arrivent pas à rejoindre le réseau
+            // du PC : on crée le nôtre, le PC le rejoint et dépose les fichiers.
+            incoming.values.removeIf { it.expires < System.currentTimeMillis() }
+            incoming[req.token] = Incoming(req.files, req.name, System.currentTimeMillis() + 600_000)
+            return try {
+                val h = Wifi.host(ctx)
+                hotspot = h
+                Thread {
+                    Thread.sleep(300_000)
+                    if (hotspot === h) { h.close(); hotspot = null }
+                }.start()
+                Reply(req.token, true, h.info.copy(ip = Wifi.hotspotIp() ?: ""), lanIps())
+            } catch (e: Exception) {
+                incoming.remove(req.token)
+                done(false, "", "connexion au PC impossible : ${e.message ?: "point d'accès indisponible"}")
+                refuse
+            }
         }
         // L'expéditeur va déposer les fichiers : seul ce jeton y est autorisé.
         incoming.values.removeIf { it.expires < System.currentTimeMillis() }
@@ -203,13 +228,16 @@ object Engine {
         runCatching { Socket().use { it.connect(InetSocketAddress(ip, port), 900) }; true }.getOrDefault(false)
     }
 
-    private fun pullAll(req: Request, host: HostInfo) {
-        var joined: Joined? = null
+    private fun pullAll(req: Request, host: HostInfo, pre: Joined?) {
+        var joined: Joined? = pre
         try {
             if (!host.ssid.startsWith("DIRECT-GD-")) throw IllegalStateException("réseau temporaire invalide")
             val lanIp = reachable(req.lan, host.port)
             val open: () -> Socket
-            if (lanIp != null) {
+            val j0 = joined
+            if (j0 != null) {
+                open = { j0.connect(host.port) }
+            } else if (lanIp != null) {
                 open = { Socket().apply { connect(InetSocketAddress(lanIp, host.port), 4000) } }
             } else {
                 val j = Wifi.join(ctx, host).also { joined = it }

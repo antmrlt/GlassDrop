@@ -279,6 +279,7 @@ impl Engine {
         std::thread::spawn(move || {
             let r = me.send_inner(&target, files);
             if let Err(e) = r {
+                journal(&format!("envoi à {} ({}) : {e}", target.name, if target.lan.is_some() { "même Wi-Fi" } else { "Bluetooth" }));
                 me.set(Status::Done { ok: false, text: e, folder: None });
             }
             // Laisse le temps à l'autre appareil de finir avant de couper le réseau.
@@ -319,16 +320,23 @@ impl Engine {
         req.host = Some(hs.info.clone());
         *self.hotspot.lock().unwrap() = Some(hs);
         self.outgoing.lock().unwrap().insert(req.token.clone(), Outgoing { served: vec![false; files.len()], files: files.clone(), last: Instant::now() });
-        let reply = ble::send_request(target, &req, Duration::from_secs(70))?;
+        // Décision (60 s max), puis le téléphone tente de rejoindre notre réseau.
+        let reply = ble::send_request(target, &req, Duration::from_secs(150))?;
         if !reply.ok {
             self.outgoing.lock().unwrap().remove(&req.token);
             return Err(format!("{} a refusé", target.name));
         }
-        if reply.host.is_some() {
-            // Le PC héberge toujours quand il envoie : un destinataire qui
-            // propose son propre réseau ne suit pas le protocole.
+        if let Some(h) = reply.host.clone() {
+            // Le téléphone n'a pas pu rejoindre notre réseau : il a créé le
+            // sien. On le rejoint et on dépose les fichiers.
             self.outgoing.lock().unwrap().remove(&req.token);
-            return Err("réponse inattendue".into());
+            self.hotspot.lock().unwrap().take();
+            self.set(Status::Waiting { to: format!("{} (Wi-Fi)", target.name) });
+            let joined = wfd::join_peer(&h)?;
+            let addr: SocketAddr = format!("{}:{}", h.ip, h.port).parse().map_err(|_| "adresse invalide".to_string())?;
+            let r = self.push_all(addr, &req.token, &files, &target.name);
+            drop(joined);
+            return r;
         }
         // Le destinataire vient chercher les fichiers : on attend la fin.
         self.set(Status::Sending { name: req.files[0].0.clone(), index: 0, total: files.len(), sent: 0, size: req.files[0].1 });
@@ -545,4 +553,18 @@ impl Engine {
             _ => respond(&mut s, "404 Not Found", "text/plain", b"inconnu"),
         }
     }
+}
+
+/// Journal des échecs : %APPDATA%\GlassDrop\journal.txt (gardé court).
+pub fn journal(line: &str) {
+    let path = crate::proto::data_dir().join("journal.txt");
+    let mut old = std::fs::read_to_string(&path).unwrap_or_default();
+    if old.len() > 64 * 1024 {
+        old = old[old.len() - 32 * 1024..].to_string();
+        if let Some(i) = old.find('\n') {
+            old = old[i + 1..].to_string();
+        }
+    }
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let _ = std::fs::write(&path, format!("{old}[{t}] {line}\n"));
 }

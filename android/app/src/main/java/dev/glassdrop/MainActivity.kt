@@ -56,6 +56,7 @@ import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Inventory2
 import androidx.compose.material.icons.outlined.Layers
+import androidx.compose.material.icons.outlined.LocationOn
 import androidx.compose.material.icons.outlined.Laptop
 import androidx.compose.material.icons.outlined.PhoneAndroid
 import androidx.compose.material3.Icon
@@ -112,6 +113,9 @@ class MainActivity : ComponentActivity() {
         Hub.foreground.value = true
         Hub.refreshHistory(this)
         overlayAllowed.value = Settings.canDrawOverlays(this)
+        // Android 11 et avant : sans localisation, ni recherche Bluetooth ni réseau temporaire.
+        locationOff.value = Build.VERSION.SDK_INT < 31 &&
+            getSystemService(android.location.LocationManager::class.java)?.isLocationEnabled == false
     }
 
     override fun onPause() {
@@ -121,6 +125,7 @@ class MainActivity : ComponentActivity() {
 }
 
 private val overlayAllowed = mutableStateOf(true)
+private val locationOff = mutableStateOf(false)
 private val Title = TextStyle(color = Ink, fontWeight = FontWeight.Bold, letterSpacing = (-0.6).sp)
 
 @Composable
@@ -209,6 +214,11 @@ fun Home() {
                         },
                         color = InkSoft, fontSize = 13.sp,
                     )
+                }
+            }
+            if (locationOff.value) item {
+                Banner(Icons.Outlined.LocationOn, "Localisation désactivée", "Sur ce téléphone, elle est nécessaire pour trouver les appareils et s'y connecter.", "Activer") {
+                    ctx.startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS))
                 }
             }
             if (bleError != null) item {

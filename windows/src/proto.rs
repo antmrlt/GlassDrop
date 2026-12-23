@@ -125,6 +125,24 @@ impl HostInfo {
         }
         Ok(())
     }
+
+    /// Réseau créé par le téléphone destinataire (SSID choisi par Android) :
+    /// accepté seulement en réponse à notre propre demande, avec son adresse.
+    pub fn validate_peer(&self) -> Result<(), &'static str> {
+        if self.ssid.is_empty() || self.ssid.len() > 32 || self.ssid.chars().any(|c| c.is_control()) {
+            return Err("réseau temporaire invalide");
+        }
+        if self.pass.len() < 8 || self.pass.len() > 63 || !self.pass.bytes().all(|c| (0x20..0x7f).contains(&c)) {
+            return Err("mot de passe Wi-Fi invalide");
+        }
+        if self.port != PORT {
+            return Err("port invalide");
+        }
+        match self.ip.parse::<Ipv4Addr>() {
+            Ok(a) if is_local_peer(&IpAddr::V4(a)) => Ok(()),
+            _ => Err("adresse du téléphone inconnue"),
+        }
+    }
 }
 
 /// Adresses acceptées pour un pair : réseaux privés et lien local uniquement
@@ -205,22 +223,44 @@ pub fn downloads_dir() -> PathBuf {
     d
 }
 
-/// Adresses IPv4 locales (privées) de ce PC, la principale en premier.
-pub fn lan_ips() -> Vec<String> {
-    let mut out = Vec::new();
-    // Astuce : l'adresse source choisie pour joindre une IP externe = interface principale.
-    if let Ok(s) = UdpSocket::bind("0.0.0.0:0") {
-        if s.connect("8.8.8.8:80").is_ok() {
-            if let Ok(a) = s.local_addr() {
-                if let IpAddr::V4(v4) = a.ip() {
-                    if v4.is_private() {
-                        out.push(v4.to_string());
-                    }
+/// Adresses IPv4 privées de toutes les cartes réseau de ce PC, les réseaux
+/// domestiques (192.168.x) d'abord. On ne se fie pas à la route par défaut :
+/// un VPN (Cloudflare WARP, Tailscale…) la détourne vers sa propre adresse.
+pub fn local_ipv4s() -> Vec<Ipv4Addr> {
+    use std::net::ToSocketAddrs;
+    let mut out: Vec<Ipv4Addr> = Vec::new();
+    let host = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "localhost".into());
+    if let Ok(addrs) = (host.as_str(), 0).to_socket_addrs() {
+        for a in addrs {
+            if let IpAddr::V4(v4) = a.ip() {
+                if v4.is_private() && !out.contains(&v4) {
+                    out.push(v4);
                 }
             }
         }
     }
+    // Route par défaut en secours (si le nom ne se résout pas).
+    if let Ok(s) = UdpSocket::bind("0.0.0.0:0") {
+        if s.connect("8.8.8.8:80").is_ok() {
+            if let Ok(SocketAddr::V4(a)) = s.local_addr() {
+                if a.ip().is_private() && !out.contains(a.ip()) {
+                    out.push(*a.ip());
+                }
+            }
+        }
+    }
+    let rank = |ip: &Ipv4Addr| match ip.octets() {
+        [192, 168, ..] => 0,
+        [10, ..] => 1,
+        _ => 2,
+    };
+    out.sort_by_key(rank);
     out
+}
+
+/// Adresses à annoncer à l'autre appareil pour qu'il nous joigne.
+pub fn lan_ips() -> Vec<String> {
+    local_ipv4s().into_iter().take(8).map(|ip| ip.to_string()).collect()
 }
 
 pub fn same_subnet_reachable(ips: &[String], port: u16) -> Option<SocketAddr> {

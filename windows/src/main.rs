@@ -72,7 +72,7 @@ fn geom(s: State) -> [f32; 4] {
         State::Near => [12.0, 480.0, 168.0, 40.0],
         State::Ask => [12.0, 600.0, 84.0, 42.0],
         State::Sending => [12.0, 420.0, 74.0, 37.0],
-        State::Done => [12.0, 340.0, 54.0, 27.0],
+        State::Done => [12.0, 460.0, 54.0, 27.0],
         State::ShelfTab => [4.0, 132.0, 30.0, 15.0],
         State::Shelf => [12.0, render::SHELF_W, render::SHELF_H, 34.0],
     }
